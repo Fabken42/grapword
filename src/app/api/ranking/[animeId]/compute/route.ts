@@ -1,0 +1,172 @@
+import { NextRequest, NextResponse } from "next/server";
+import mongoose from "mongoose";
+import { connectDB } from "@/lib/db/mongodb";
+import { requireAuth } from "@/lib/auth";
+import { Anime } from "@/models/Anime";
+import { Episode } from "@/models/Episode";
+import { SubtitleLine } from "@/models/SubtitleLine";
+import { AnimeWordStats } from "@/models/AnimeWordStats";
+import {
+  extractEpisodeWordCounts,
+  mergeStoredWordStats,
+} from "@/lib/japanese/tokenizer";
+
+const MAX_STORED_UNIQUE_WORDS = 10_000;
+
+type RouteContext = {
+  params: Promise<{ animeId: string }>;
+};
+
+export async function POST(request: NextRequest, context: RouteContext) {
+  try {
+    const session = await requireAuth();
+    if (!session) {
+      return NextResponse.json({ error: "Não autorizado" }, { status: 401 });
+    }
+
+    const { animeId } = await context.params;
+    if (!mongoose.Types.ObjectId.isValid(animeId)) {
+      return NextResponse.json(
+        { error: "ID de anime inválido" },
+        { status: 400 }
+      );
+    }
+
+    let reset = false;
+    let batchSize = 10;
+
+    try {
+      const body = await request.json();
+      reset = Boolean(body?.reset);
+      if (body?.batchSize) {
+        batchSize = Math.min(20, Math.max(1, Number(body.batchSize) || 10));
+      }
+    } catch {
+      // Body vazio é aceito com defaults
+    }
+
+    await connectDB();
+
+    const animeObjectId = new mongoose.Types.ObjectId(animeId);
+    const anime = await Anime.findById(animeObjectId).lean();
+    if (!anime) {
+      return NextResponse.json(
+        { error: "Anime não encontrado" },
+        { status: 404 }
+      );
+    }
+
+    const allEpisodes = await Episode.find({ animeId: animeObjectId })
+      .select({ _id: 1 })
+      .sort({ season: 1, episodeNumber: 1 })
+      .lean();
+
+    const totalEpisodes = allEpisodes.length;
+
+    if (totalEpisodes === 0) {
+      await AnimeWordStats.deleteOne({ animeId: animeObjectId });
+      return NextResponse.json({
+        done: true,
+        processedEpisodes: 0,
+        totalEpisodes: 0,
+        batchProcessed: 0,
+        totalTokens: 0,
+      });
+    }
+
+    let statsDoc = await AnimeWordStats.findOne({ animeId: animeObjectId });
+
+    if (reset || !statsDoc || statsDoc.stale) {
+      if (!statsDoc) {
+        statsDoc = new AnimeWordStats({
+          animeId: animeObjectId,
+          processedEpisodeIds: [],
+          totalTokens: 0,
+          stale: false,
+          words: [],
+        });
+      } else {
+        statsDoc.processedEpisodeIds = [];
+        statsDoc.totalTokens = 0;
+        statsDoc.stale = false;
+        statsDoc.words = [];
+      }
+    }
+
+    const processedSet = new Set(
+      statsDoc.processedEpisodeIds.map((id) => String(id))
+    );
+
+    const pendingEpisodeIds = allEpisodes
+      .map((ep) => ep._id)
+      .filter((id) => !processedSet.has(String(id)));
+
+    if (pendingEpisodeIds.length === 0) {
+      if (statsDoc.stale) {
+        statsDoc.stale = false;
+        await statsDoc.save();
+      }
+      return NextResponse.json({
+        done: true,
+        processedEpisodes: statsDoc.processedEpisodeIds.length,
+        totalEpisodes,
+        batchProcessed: 0,
+        totalTokens: statsDoc.totalTokens,
+      });
+    }
+
+    const batchIds = pendingEpisodeIds.slice(0, batchSize);
+
+    const lines = await SubtitleLine.find({ epId: { $in: batchIds } })
+      .select({ epId: 1, t: 1 })
+      .lean();
+
+    const textsByEpisode = new Map<string, string[]>();
+    for (const id of batchIds) {
+      textsByEpisode.set(String(id), []);
+    }
+    for (const line of lines) {
+      const key = String(line.epId);
+      const arr = textsByEpisode.get(key);
+      if (arr) arr.push(line.t);
+    }
+
+    const batchInput = Array.from(textsByEpisode.entries()).map(
+      ([episodeId, texts]) => ({ episodeId, texts })
+    );
+
+    const { entries, totalTokens } = await extractEpisodeWordCounts(batchInput);
+
+    const merged = mergeStoredWordStats(statsDoc.words, entries).slice(
+      0,
+      MAX_STORED_UNIQUE_WORDS
+    );
+
+    statsDoc.words = merged;
+    statsDoc.totalTokens += totalTokens;
+    statsDoc.processedEpisodeIds.push(...batchIds);
+    statsDoc.stale = false;
+    await statsDoc.save();
+
+    const done = statsDoc.processedEpisodeIds.length >= totalEpisodes;
+
+    return NextResponse.json({
+      done,
+      processedEpisodes: statsDoc.processedEpisodeIds.length,
+      totalEpisodes,
+      batchProcessed: batchIds.length,
+      totalTokens: statsDoc.totalTokens,
+    });
+  } catch (error) {
+    console.error("[POST /api/ranking/[animeId]/compute]", error);
+    return NextResponse.json(
+      {
+        error:
+          error instanceof Error
+            ? `Erro ao calcular ranking: ${error.message}`
+            : "Erro ao calcular ranking do anime.",
+      },
+      { status: 500 }
+    );
+  }
+}

@@ -1,0 +1,115 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { buildAnimeRanking } from "../ranking";
+import { extractEpisodeWordCounts, katakanaToHiragana } from "../tokenizer";
+import type { IWordStatEntry } from "@/models/AnimeWordStats";
+
+test("katakanaToHiragana converts katakana to hiragana accurately", () => {
+  assert.equal(katakanaToHiragana("ボク"), "ぼく");
+  assert.equal(katakanaToHiragana("タベル"), "たべる");
+  assert.equal(katakanaToHiragana("アニメ"), "あにめ");
+});
+
+test("buildAnimeRanking unifies 僕, ぼく and ボク into a single entry with variant breakdown", () => {
+  const raw: IWordStatEntry[] = [
+    { w: "僕", r: "ぼく", p: "名詞", pd: "代名詞", c: 40, e: 10 },
+    { w: "ぼく", r: "ぼく", p: "名詞", pd: "代名詞", c: 12, e: 5 },
+    { w: "ボク", r: "ぼく", p: "名詞", pd: "代名詞", c: 3, e: 2 },
+    { w: "呪い", r: "のろい", p: "名詞", pd: "一般", c: 30, e: 8 },
+  ];
+
+  const { items } = buildAnimeRanking(raw, {
+    unifyVariants: true,
+    hidePronouns: false,
+    totalEpisodes: 12,
+  });
+
+  assert.equal(items.length, 2);
+  assert.equal(items[0].word, "僕");
+  assert.equal(items[0].count, 55);
+  assert.equal(items[0].variants.length, 3);
+  assert.deepEqual(items[0].variants, [
+    { form: "僕", count: 40 },
+    { form: "ぼく", count: 12 },
+    { form: "ボク", count: 3 },
+  ]);
+});
+
+test("buildAnimeRanking does NOT merge ambiguous homophones like 橋 and 箸", () => {
+  const raw: IWordStatEntry[] = [
+    { w: "橋", r: "はし", p: "名詞", pd: "一般", c: 20, e: 4 },
+    { w: "箸", r: "はし", p: "名詞", pd: "一般", c: 15, e: 3 },
+    { w: "はし", r: "はし", p: "名詞", pd: "一般", c: 5, e: 2 },
+  ];
+
+  const { items } = buildAnimeRanking(raw, {
+    unifyVariants: true,
+    totalEpisodes: 10,
+  });
+
+  assert.equal(items.length, 3);
+  assert.deepEqual(
+    items.map((i) => i.word),
+    ["橋", "箸", "はし"]
+  );
+});
+
+test("buildAnimeRanking applies global blacklist and custom aliases properly", () => {
+  const raw: IWordStatEntry[] = [
+    { w: "私", r: "わたし", p: "名詞", pd: "代名詞", c: 100, e: 12 },
+    { w: "やばい", r: "やばい", p: "形容詞", pd: "自立", c: 25, e: 8 },
+    { w: "ヤバい", r: "やばい", p: "形容詞", pd: "自立", c: 10, e: 4 },
+    { w: "領域", r: "りょういき", p: "名詞", pd: "一般", c: 30, e: 6 },
+  ];
+
+  const { items } = buildAnimeRanking(raw, {
+    hidePronouns: false,
+    blacklist: [{ word: "私", reading: "わたし" }],
+    aliases: [{ source: "ヤバい", target: "やばい" }],
+    totalEpisodes: 12,
+  });
+
+  assert.equal(items.length, 2);
+  assert.equal(items[0].word, "やばい");
+  assert.equal(items[0].count, 35);
+  assert.equal(items[1].word, "領域");
+});
+
+test("Kuromoji tokenizer lemmatizes Japanese verbs and unifies 僕/ぼく/ボク end-to-end", async () => {
+  const { entries } = await extractEpisodeWordCounts([
+    {
+      episodeId: "ep1",
+      texts: [
+        "僕はラーメンを食べたよ！",
+        "ぼくも昨日食べた。",
+      ],
+    },
+    {
+      episodeId: "ep2",
+      texts: [
+        "ボクは食べないけど、ラーメンが好きだ。",
+      ],
+    },
+  ]);
+
+  const { items } = buildAnimeRanking(entries, {
+    unifyVariants: true,
+    hidePronouns: false,
+    totalEpisodes: 2,
+  });
+
+  const boku = items.find((i) => i.word === "僕");
+  const taberu = items.find((i) => i.word === "食べる");
+  const ramen = items.find((i) => i.word === "ラーメン");
+
+  assert.ok(boku, "Expected 僕 to be present");
+  assert.equal(boku.count, 3);
+  assert.equal(boku.variants.length, 3);
+
+  assert.ok(taberu, "Expected 食べる (lemmatized) to be present");
+  assert.equal(taberu.count, 3);
+  assert.equal(taberu.episodeCount, 2);
+
+  assert.ok(ramen, "Expected ラーメン to be present");
+  assert.equal(ramen.count, 2);
+});
