@@ -137,7 +137,16 @@ export async function POST(request: NextRequest, context: RouteContext) {
 
     const { entries, totalTokens } = await extractEpisodeWordCounts(batchInput);
 
-    const merged = mergeStoredWordStats(statsDoc.words, entries).slice(
+    const existingPlainWords = statsDoc.words.map((item) => ({
+      w: item.w,
+      r: item.r ?? "",
+      p: item.p ?? "",
+      pd: item.pd ?? "",
+      c: item.c,
+      e: item.e,
+    }));
+
+    const merged = mergeStoredWordStats(existingPlainWords, entries).slice(
       0,
       MAX_STORED_UNIQUE_WORDS
     );

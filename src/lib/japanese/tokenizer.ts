@@ -166,21 +166,45 @@ export function mergeStoredWordStats(
   const map = new Map<string, IWordStatEntry>();
 
   for (const item of existing) {
-    map.set(`${item.w}\u0000${item.p}`, { ...item });
+    if (!item?.w) continue;
+    const count = Number(item.c);
+    const epCount = Number(item.e);
+    map.set(`${item.w}\u0000${item.p ?? ""}`, {
+      w: String(item.w),
+      r: String(item.r ?? ""),
+      p: String(item.p ?? ""),
+      pd: String(item.pd ?? ""),
+      c: Number.isFinite(count) ? count : 0,
+      e: Number.isFinite(epCount) ? epCount : 0,
+    });
   }
 
   for (const item of incoming) {
-    const key = `${item.w}\u0000${item.p}`;
+    if (!item?.w) continue;
+    const count = Number(item.c);
+    const epCount = Number(item.e);
+    const safeCount = Number.isFinite(count) ? count : 0;
+    const safeEpCount = Number.isFinite(epCount) ? epCount : 0;
+    const key = `${item.w}\u0000${item.p ?? ""}`;
     const prev = map.get(key);
     if (prev) {
-      prev.c += item.c;
-      prev.e += item.e;
-      if (!prev.r && item.r) prev.r = item.r;
-      if (!prev.pd && item.pd) prev.pd = item.pd;
+      prev.c += safeCount;
+      prev.e += safeEpCount;
+      if (!prev.r && item.r) prev.r = String(item.r);
+      if (!prev.pd && item.pd) prev.pd = String(item.pd);
     } else {
-      map.set(key, { ...item });
+      map.set(key, {
+        w: String(item.w),
+        r: String(item.r ?? ""),
+        p: String(item.p ?? ""),
+        pd: String(item.pd ?? ""),
+        c: safeCount,
+        e: safeEpCount,
+      });
     }
   }
 
-  return Array.from(map.values()).sort((a, b) => b.c - a.c || b.e - a.e);
+  return Array.from(map.values())
+    .filter((item) => item.c > 0 && item.e > 0)
+    .sort((a, b) => b.c - a.c || b.e - a.e);
 }

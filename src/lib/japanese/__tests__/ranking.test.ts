@@ -1,7 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { buildAnimeRanking } from "../ranking";
-import { extractEpisodeWordCounts, katakanaToHiragana } from "../tokenizer";
+import {
+  extractEpisodeWordCounts,
+  katakanaToHiragana,
+  mergeStoredWordStats,
+} from "../tokenizer";
 import type { IWordStatEntry } from "@/models/AnimeWordStats";
 
 test("katakanaToHiragana converts katakana to hiragana accurately", () => {
@@ -112,4 +116,40 @@ test("Kuromoji tokenizer lemmatizes Japanese verbs and unifies 僕/ぼく/ボク
 
   assert.ok(ramen, "Expected ラーメン to be present");
   assert.equal(ramen.count, 2);
+});
+
+test("mergeStoredWordStats handles Mongoose-like getter subdocuments without producing NaN", () => {
+  // Simula subdocumentos do Mongoose onde as propriedades vivem no prototype/getters
+  const mongooseLikeSubdoc = Object.create({
+    get w() {
+      return "食べる";
+    },
+    get r() {
+      return "たべる";
+    },
+    get p() {
+      return "動詞";
+    },
+    get pd() {
+      return "自立";
+    },
+    get c() {
+      return 10;
+    },
+    get e() {
+      return 4;
+    },
+  }) as IWordStatEntry;
+
+  const merged = mergeStoredWordStats(
+    [mongooseLikeSubdoc],
+    [{ w: "食べる", r: "たべる", p: "動詞", pd: "自立", c: 5, e: 2 }]
+  );
+
+  assert.equal(merged.length, 1);
+  assert.equal(merged[0].w, "食べる");
+  assert.equal(merged[0].c, 15);
+  assert.equal(merged[0].e, 6);
+  assert.ok(!Number.isNaN(merged[0].c));
+  assert.ok(!Number.isNaN(merged[0].e));
 });
