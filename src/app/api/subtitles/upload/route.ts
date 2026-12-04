@@ -249,6 +249,7 @@ export async function POST(request: NextRequest) {
           st: line.startMs,
           et: line.endMs,
           t: line.text,
+          ...(line.speaker ? { sp: line.speaker } : {}),
         }));
 
         await SubtitleLine.insertMany(lineDocs, { ordered: false });

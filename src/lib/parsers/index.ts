@@ -1,5 +1,5 @@
 import type { SubtitleFormat } from "@/models/Episode";
-import { cleanJapaneseSubtitleText } from "./cleanText";
+import { parseSpokenSubtitleLine } from "./cleanText";
 import { parseAssTime, parseSrtOrVttTime } from "./time";
 
 export interface ParsedSubtitleLine {
@@ -7,6 +7,7 @@ export interface ParsedSubtitleLine {
   startMs: number;
   endMs: number;
   text: string;
+  speaker?: string;
 }
 
 export interface ParseResult {
@@ -14,6 +15,10 @@ export interface ParseResult {
   lines: ParsedSubtitleLine[];
   durationMs: number;
 }
+
+// Estilos ASS típicos de conteúdo NÃO falado (abertura, encerramento, placas, créditos, karaokê)
+const NON_SPOKEN_ASS_STYLE_REGEX =
+  /(^|[\s_.-])(op|ed|opening|ending|song|songs|lyric|lyrics|karaoke|romaji|sign|signs|title|titles|telop|caption|captions|credit|credits|staff|note|notes|eyecatch|insert)([\s_.-]|$)|(歌詞|テロップ|タイトル|看板|注釈|提供|スタッフ|クレジット)/i;
 
 export function detectSubtitleFormat(
   filename: string,
@@ -41,7 +46,12 @@ export function detectSubtitleFormat(
 }
 
 function deduplicateAndSort(
-  rawLines: Array<{ startMs: number; endMs: number; text: string }>
+  rawLines: Array<{
+    startMs: number;
+    endMs: number;
+    text: string;
+    speaker?: string;
+  }>
 ): ParsedSubtitleLine[] {
   const sorted = rawLines
     .filter((line) => line.text.length > 0 && line.startMs >= 0)
@@ -60,6 +70,9 @@ function deduplicateAndSort(
       if (line.endMs > prev.endMs) {
         prev.endMs = line.endMs;
       }
+      if (!prev.speaker && line.speaker) {
+        prev.speaker = line.speaker;
+      }
       continue;
     }
 
@@ -68,6 +81,7 @@ function deduplicateAndSort(
       startMs: line.startMs,
       endMs: Math.max(line.endMs, line.startMs),
       text: line.text,
+      ...(line.speaker ? { speaker: line.speaker } : {}),
     });
   }
 
@@ -77,7 +91,12 @@ function deduplicateAndSort(
 export function parseSrt(content: string): ParsedSubtitleLine[] {
   const normalized = content.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
   const blocks = normalized.split(/\n{2,}/);
-  const rawLines: Array<{ startMs: number; endMs: number; text: string }> = [];
+  const rawLines: Array<{
+    startMs: number;
+    endMs: number;
+    text: string;
+    speaker?: string;
+  }> = [];
 
   for (const block of blocks) {
     const rows = block
@@ -100,11 +119,12 @@ export function parseSrt(content: string): ParsedSubtitleLine[] {
 
     if (startMs === null || endMs === null) continue;
 
-    const textJoined = rows.slice(timeRowIndex + 1).join(" ");
-    const cleaned = cleanJapaneseSubtitleText(textJoined);
+    // Mantém \n entre sublinhas para que o parser identifique falantes em cada linha
+    const textJoined = rows.slice(timeRowIndex + 1).join("\n");
+    const { text, speaker } = parseSpokenSubtitleLine(textJoined);
 
-    if (cleaned) {
-      rawLines.push({ startMs, endMs, text: cleaned });
+    if (text) {
+      rawLines.push({ startMs, endMs, text, speaker: speaker || undefined });
     }
   }
 
@@ -114,7 +134,12 @@ export function parseSrt(content: string): ParsedSubtitleLine[] {
 export function parseVtt(content: string): ParsedSubtitleLine[] {
   const normalized = content.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
   const blocks = normalized.split(/\n{2,}/);
-  const rawLines: Array<{ startMs: number; endMs: number; text: string }> = [];
+  const rawLines: Array<{
+    startMs: number;
+    endMs: number;
+    text: string;
+    speaker?: string;
+  }> = [];
 
   for (const block of blocks) {
     const trimmed = block.trim();
@@ -146,11 +171,11 @@ export function parseVtt(content: string): ParsedSubtitleLine[] {
 
     if (startMs === null || endMs === null) continue;
 
-    const textJoined = rows.slice(timeRowIndex + 1).join(" ");
-    const cleaned = cleanJapaneseSubtitleText(textJoined);
+    const textJoined = rows.slice(timeRowIndex + 1).join("\n");
+    const { text, speaker } = parseSpokenSubtitleLine(textJoined);
 
-    if (cleaned) {
-      rawLines.push({ startMs, endMs, text: cleaned });
+    if (text) {
+      rawLines.push({ startMs, endMs, text, speaker: speaker || undefined });
     }
   }
 
@@ -160,11 +185,18 @@ export function parseVtt(content: string): ParsedSubtitleLine[] {
 export function parseAss(content: string): ParsedSubtitleLine[] {
   const normalized = content.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
   const rows = normalized.split("\n");
-  const rawLines: Array<{ startMs: number; endMs: number; text: string }> = [];
+  const rawLines: Array<{
+    startMs: number;
+    endMs: number;
+    text: string;
+    speaker?: string;
+  }> = [];
 
   let inEvents = false;
   let startIdx = 1;
   let endIdx = 2;
+  let styleIdx = 3;
+  let nameIdx = 4;
   let textIdx = 9;
   let totalFields = 10;
 
@@ -186,9 +218,13 @@ export function parseAss(content: string): ParsedSubtitleLine[] {
         .map((c) => c.trim().toLowerCase());
       const foundStart = cols.indexOf("start");
       const foundEnd = cols.indexOf("end");
+      const foundStyle = cols.indexOf("style");
+      const foundName = cols.indexOf("name");
       const foundText = cols.indexOf("text");
       if (foundStart !== -1) startIdx = foundStart;
       if (foundEnd !== -1) endIdx = foundEnd;
+      if (foundStyle !== -1) styleIdx = foundStyle;
+      if (foundName !== -1) nameIdx = foundName;
       if (foundText !== -1) textIdx = foundText;
       totalFields = cols.length;
       continue;
@@ -212,13 +248,30 @@ export function parseAss(content: string): ParsedSubtitleLine[] {
 
     if (parts.length <= textIdx) continue;
 
+    // Ignora estilos de música (OP/ED/Karaoke), placas (Signs/Telop) e créditos
+    const styleName = (parts[styleIdx] ?? "").trim();
+    if (styleName && NON_SPOKEN_ASS_STYLE_REGEX.test(styleName)) {
+      continue;
+    }
+
     const startMs = parseAssTime(parts[startIdx]);
     const endMs = parseAssTime(parts[endIdx]);
     if (startMs === null || endMs === null) continue;
 
-    const cleaned = cleanJapaneseSubtitleText(parts[textIdx]);
-    if (cleaned) {
-      rawLines.push({ startMs, endMs, text: cleaned });
+    const { text, speaker } = parseSpokenSubtitleLine(parts[textIdx]);
+    if (text) {
+      const actorField = (parts[nameIdx] ?? "").trim();
+      const resolvedSpeaker =
+        speaker ||
+        (actorField && !NON_SPOKEN_ASS_STYLE_REGEX.test(actorField)
+          ? actorField
+          : "");
+      rawLines.push({
+        startMs,
+        endMs,
+        text,
+        speaker: resolvedSpeaker || undefined,
+      });
     }
   }
 

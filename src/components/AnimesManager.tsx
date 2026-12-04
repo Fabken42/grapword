@@ -24,6 +24,7 @@ import {
   X,
   FolderArchive,
   BookOpen,
+  Sparkles,
 } from "lucide-react";
 import { parseEpisodeFromFilename } from "@/lib/parsers/filename";
 import { formatTimestamp } from "@/lib/parsers/time";
@@ -119,6 +120,12 @@ export function AnimesManager() {
   const [loadingEpisodesFor, setLoadingEpisodesFor] = useState<string | null>(
     null
   );
+
+  // Higienização de legendas já salvas (remove rótulos de falante, sons, músicas ♪)
+  const [sanitizingAnimeId, setSanitizingAnimeId] = useState<string | null>(
+    null
+  );
+  const [sanitizeBanner, setSanitizeBanner] = useState<string>("");
 
   const loadData = useCallback(async () => {
     try {
@@ -355,6 +362,48 @@ export function AnimesManager() {
     const res = await fetch(`/api/episodes/${episodeId}`, { method: "DELETE" });
     if (res.ok) {
       await Promise.all([loadData(), loadEpisodes(animeId)]);
+    }
+  }
+
+  async function sanitizeAnime(anime: AnimeItem) {
+    setSanitizingAnimeId(anime._id);
+    setSanitizeBanner("");
+
+    let offset = 0;
+    let done = false;
+    let totalCleaned = 0;
+    let totalRemoved = 0;
+
+    try {
+      while (!done) {
+        const res = await fetch(`/api/animes/${anime._id}/sanitize`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ offset, batchSize: 15 }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || "Erro ao higienizar legendas.");
+        }
+        totalCleaned += data.linesCleaned ?? 0;
+        totalRemoved += data.linesRemoved ?? 0;
+        offset = data.processedEpisodes ?? offset + 15;
+        done = Boolean(data.done);
+      }
+
+      setSanitizeBanner(
+        `"${anime.title}" higienizado: ${totalCleaned.toLocaleString("pt-BR")} falas limpas (rótulos/efeitos removidos) e ${totalRemoved.toLocaleString("pt-BR")} linhas não-faladas removidas. Recalcule o ranking para ver a contagem atualizada.`
+      );
+      await loadData();
+      if (expandedAnimeId === anime._id) {
+        await loadEpisodes(anime._id);
+      }
+    } catch (err) {
+      setSanitizeBanner(
+        err instanceof Error ? err.message : "Erro ao higienizar."
+      );
+    } finally {
+      setSanitizingAnimeId(null);
     }
   }
 
@@ -777,9 +826,30 @@ export function AnimesManager() {
 
       {/* Lista de Animes cadastrados */}
       <section className="space-y-3">
-        <h2 className="text-base font-bold text-zinc-100">
-          Animes no Acervo ({animes.length})
-        </h2>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-base font-bold text-zinc-100">
+            Animes no Acervo ({animes.length})
+          </h2>
+          <span className="text-[11px] text-zinc-500">
+            Use &ldquo;Higienizar&rdquo; em animes antigos para remover rótulos de falante, sons e músicas (♪) já salvos.
+          </span>
+        </div>
+
+        {sanitizeBanner && (
+          <div className="flex items-start justify-between gap-3 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3.5 text-xs text-emerald-200">
+            <div className="flex items-start gap-2">
+              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
+              <span>{sanitizeBanner}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSanitizeBanner("")}
+              className="text-emerald-300/70 hover:text-emerald-100 cursor-pointer"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        )}
 
         {loading ? (
           <div className="flex items-center gap-2 py-8 text-sm text-zinc-400">
@@ -849,14 +919,37 @@ export function AnimesManager() {
                       </div>
                     </button>
 
-                    <button
-                      type="button"
-                      onClick={() => deleteAnime(anime)}
-                      title="Remover anime"
-                      className="rounded-lg p-2 text-zinc-500 hover:bg-rose-500/15 hover:text-rose-400 cursor-pointer"
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </button>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={
+                          sanitizingAnimeId !== null || anime.episodeCount === 0
+                        }
+                        onClick={() => sanitizeAnime(anime)}
+                        title="Limpar rótulos de falante (ex: （オールマイト）), efeitos sonoros e músicas (♪) das legendas já enviadas"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs font-medium text-zinc-300 hover:border-amber-500/40 hover:text-amber-300 disabled:opacity-40 cursor-pointer"
+                      >
+                        {sanitizingAnimeId === anime._id ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-400" />
+                        ) : (
+                          <Sparkles className="h-3.5 w-3.5 text-amber-400" />
+                        )}
+                        <span className="hidden sm:inline">
+                          {sanitizingAnimeId === anime._id
+                            ? "Limpando..."
+                            : "Higienizar"}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => deleteAnime(anime)}
+                        title="Remover anime"
+                        className="rounded-lg p-2 text-zinc-500 hover:bg-rose-500/15 hover:text-rose-400 cursor-pointer"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    </div>
                   </div>
 
                   {isExpanded && (

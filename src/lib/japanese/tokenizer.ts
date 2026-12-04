@@ -1,6 +1,7 @@
 import path from "path";
 import kuromoji, { type IpadicFeatures, type Tokenizer } from "kuromoji";
 import type { IWordStatEntry } from "@/models/AnimeWordStats";
+import { cleanJapaneseSubtitleText } from "@/lib/parsers/cleanText";
 
 declare global {
   // eslint-disable-next-line no-var
@@ -84,7 +85,10 @@ export async function extractEpisodeWordCounts(
   let totalTokens = 0;
 
   for (const ep of episodes) {
-    for (const text of ep.texts) {
+    for (const rawText of ep.texts) {
+      if (!rawText) continue;
+      // Dupla camada de proteção: garante que rótulos como （オールマイト）, sons e músicas (♪) nunca sejam contados
+      const text = cleanJapaneseSubtitleText(rawText);
       if (!text) continue;
       const tokens = tokenizer.tokenize(text);
 

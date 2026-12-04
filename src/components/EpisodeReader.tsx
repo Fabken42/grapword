@@ -45,6 +45,7 @@ interface LineData {
   st: number;
   et: number;
   t: string;
+  sp?: string;
 }
 
 interface SiblingEpisode {
@@ -527,8 +528,15 @@ export function EpisodeReader({ episodeId }: { episodeId: string }) {
                   </div>
 
                   {/* Texto em japonês */}
-                  <p className="font-jp flex-1 text-[15px] leading-relaxed text-zinc-100">
-                    <HighlightLocal text={line.t} term={localFilter} />
+                  <p className="font-jp flex flex-1 flex-wrap items-baseline gap-2 text-[15px] leading-relaxed text-zinc-100">
+                    {line.sp && (
+                      <span className="rounded bg-zinc-800/90 px-1.5 py-0.5 text-[11px] font-normal text-zinc-400">
+                        {line.sp}
+                      </span>
+                    )}
+                    <span>
+                      <HighlightLocal text={line.t} term={localFilter} />
+                    </span>
                   </p>
 
                   {/* Ações rápidas */}

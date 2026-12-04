@@ -51,6 +51,7 @@ interface SearchMatch {
   startMs: number;
   endMs: number;
   text: string;
+  speaker?: string;
   contextBefore: ContextLine[];
   contextAfter: ContextLine[];
   bookmarkId: string | null;
@@ -73,6 +74,7 @@ interface EpisodeTranscriptLine {
   st: number;
   et: number;
   t: string;
+  sp?: string;
 }
 
 function HighlightedText({ text, query }: { text: string; query: string }) {
@@ -748,11 +750,18 @@ export function SearchWorkspace() {
                         <span className="w-12 shrink-0 font-mono text-xs text-rose-400">
                           {shortTime}
                         </span>
-                        <span>
-                          <HighlightedText
-                            text={match.text}
-                            query={submittedQuery}
-                          />
+                        <span className="flex flex-wrap items-baseline gap-2">
+                          {match.speaker && (
+                            <span className="rounded bg-zinc-800/90 px-1.5 py-0.5 text-[11px] font-normal text-zinc-400">
+                              {match.speaker}
+                            </span>
+                          )}
+                          <span>
+                            <HighlightedText
+                              text={match.text}
+                              query={submittedQuery}
+                            />
+                          </span>
                         </span>
                       </p>
 
@@ -938,15 +947,22 @@ export function SearchWorkspace() {
                       >
                         {formatTimestamp(line.st)}
                       </span>
-                      <span>
-                        {isTarget ? (
-                          <HighlightedText
-                            text={line.t}
-                            query={submittedQuery}
-                          />
-                        ) : (
-                          line.t
+                      <span className="flex flex-wrap items-baseline gap-2">
+                        {line.sp && (
+                          <span className="rounded bg-zinc-800/80 px-1.5 py-0.5 text-[10px] font-normal text-zinc-400">
+                            {line.sp}
+                          </span>
                         )}
+                        <span>
+                          {isTarget ? (
+                            <HighlightedText
+                              text={line.t}
+                              query={submittedQuery}
+                            />
+                          ) : (
+                            line.t
+                          )}
+                        </span>
                       </span>
                     </div>
                   );

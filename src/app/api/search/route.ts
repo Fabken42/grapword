@@ -17,6 +17,7 @@ interface RawMatchedLine {
   st: number;
   et: number;
   t: string;
+  sp?: string;
   score?: number;
 }
 
@@ -136,6 +137,7 @@ export async function GET(request: NextRequest) {
                     st: 1,
                     et: 1,
                     t: 1,
+                    sp: 1,
                     score: { $meta: "searchScore" },
                   },
                 },
@@ -290,6 +292,7 @@ export async function GET(request: NextRequest) {
         startMs: line.st,
         endMs: line.et,
         text: line.t,
+        speaker: line.sp ?? "",
         contextBefore,
         contextAfter,
         bookmarkId: bookmarkMap.get(String(line._id)) ?? null,

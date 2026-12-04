@@ -10,7 +10,8 @@ import mongoose, { Schema, type Document, type Model } from "mongoose";
  *  - i: lineIndex (0-based, para buscar contexto antes/depois)
  *  - st: startMs
  *  - et: endMs
- *  - t: texto japonês limpo
+ *  - t: texto japonês limpo (somente fala real dos personagens)
+ *  - sp: falante opcional extraído de rótulos como "（オールマイト）" (fora do índice de busca)
  */
 export interface ISubtitleLine extends Document {
   _id: mongoose.Types.ObjectId;
@@ -22,6 +23,7 @@ export interface ISubtitleLine extends Document {
   st: number;
   et: number;
   t: string;
+  sp?: string;
 }
 
 const SubtitleLineSchema = new Schema<ISubtitleLine>(
@@ -59,6 +61,10 @@ const SubtitleLineSchema = new Schema<ISubtitleLine>(
     t: {
       type: String,
       required: true,
+    },
+    sp: {
+      type: String,
+      required: false,
     },
   },
   {

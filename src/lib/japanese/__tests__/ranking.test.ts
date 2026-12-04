@@ -153,3 +153,42 @@ test("mergeStoredWordStats handles Mongoose-like getter subdocuments without pro
   assert.ok(!Number.isNaN(merged[0].c));
   assert.ok(!Number.isNaN(merged[0].e));
 });
+
+test("extractEpisodeWordCounts ignores speaker labels like （オールマイト）, SFX, and songs", async () => {
+  const { entries } = await extractEpisodeWordCounts([
+    {
+      episodeId: "ep1",
+      texts: [
+        "（オールマイト）速い！",
+        "オールマイト!?",
+        "（笑い声）",
+        "♪オールマイトのテーマ♪",
+        "【オールマイト登場】",
+      ],
+    },
+  ]);
+
+  const { items } = buildAnimeRanking(entries, {
+    hidePronouns: false,
+    hideProperNouns: false,
+    totalEpisodes: 1,
+  });
+
+  // "オールマイト" (ou tokens dele) só pode aparecer 1x (da linha "オールマイト!?"), nunca das linhas não-faladas
+  const totalNonSpokenLeak = items
+    .filter((i) => i.word === "笑い声" || i.word === "テーマ" || i.word === "登場")
+    .reduce((sum, i) => sum + i.count, 0);
+  assert.equal(totalNonSpokenLeak, 0);
+
+  const hayai = items.find((i) => i.word === "速い");
+  assert.ok(hayai, "Expected spoken word 速い from （オールマイト）速い！");
+  assert.equal(hayai.count, 1);
+
+  const allMightTokens = items.filter(
+    (i) => i.word.includes("オール") || i.word.includes("マイト")
+  );
+  assert.ok(allMightTokens.length > 0);
+  for (const tok of allMightTokens) {
+    assert.equal(tok.count, 1, `Expected ${tok.word} count to be 1, got ${tok.count}`);
+  }
+});
