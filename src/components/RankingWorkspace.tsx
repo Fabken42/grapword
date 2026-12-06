@@ -19,6 +19,8 @@ import {
   X,
   ShieldBan,
   ArrowRight,
+  Hash,
+  BookOpen,
 } from "lucide-react";
 
 interface AnimeOption {
@@ -68,6 +70,23 @@ interface AliasItem {
   _id: string;
   source: string;
   target: string;
+}
+
+interface CustomTermCountResponse {
+  animeTitle: string;
+  totalEpisodes: number;
+  forms: string[];
+  totalCount: number;
+  matchingLines: number;
+  episodeCount: number;
+  breakdown: Array<{ form: string; count: number }>;
+  topEpisodes: Array<{
+    episodeId: string;
+    season: number;
+    episodeNumber: number;
+    count: number;
+  }>;
+  tookMs: number;
 }
 
 const POS_LABELS: Record<string, string> = {
@@ -129,6 +148,14 @@ export function RankingWorkspace() {
   } | null>(null);
 
   const [copiedRanking, setCopiedRanking] = useState(false);
+
+  // Contador de palavra/expressão específica (múltiplas grafias)
+  const [customTermInput, setCustomTermInput] = useState("");
+  const [customTermResult, setCustomTermResult] =
+    useState<CustomTermCountResponse | null>(null);
+  const [countingTerm, setCountingTerm] = useState(false);
+  const [customTermError, setCustomTermError] = useState("");
+  const [copiedCustomTerm, setCopiedCustomTerm] = useState(false);
 
   // Carrega animes, lista negra e aliases
   useEffect(() => {
@@ -208,8 +235,56 @@ export function RankingWorkspace() {
   useEffect(() => {
     if (selectedAnimeId) {
       fetchRanking(selectedAnimeId);
+      setCustomTermResult(null);
+      setCustomTermError("");
     }
   }, [selectedAnimeId, fetchRanking]);
+
+  async function handleCountCustomTerm(e: FormEvent) {
+    e.preventDefault();
+    if (!selectedAnimeId || !customTermInput.trim()) return;
+
+    setCountingTerm(true);
+    setCustomTermError("");
+
+    try {
+      const res = await fetch(`/api/ranking/${selectedAnimeId}/count`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ forms: [customTermInput.trim()] }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Erro ao contar ocorrências.");
+      }
+      setCustomTermResult(data);
+    } catch (err) {
+      setCustomTermError(
+        err instanceof Error ? err.message : "Erro ao contar termo."
+      );
+    } finally {
+      setCountingTerm(false);
+    }
+  }
+
+  async function copyCustomTermSummary() {
+    if (!customTermResult) return;
+    const formsLabel = customTermResult.forms.join(" / ");
+    const breakdownText =
+      customTermResult.breakdown.length > 1
+        ? ` (${customTermResult.breakdown
+            .map((b) => `${b.form}: ${b.count}x`)
+            .join(" · ")})`
+        : "";
+    const text = `${customTermResult.animeTitle}: ${formsLabel} — ${customTermResult.totalCount}x em ${customTermResult.episodeCount}/${customTermResult.totalEpisodes} episódios${breakdownText}`;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedCustomTerm(true);
+      setTimeout(() => setCopiedCustomTerm(false), 1800);
+    } catch {
+      // ignore
+    }
+  }
 
   async function runCompute(reset: boolean) {
     if (!selectedAnimeId) return;
@@ -677,6 +752,182 @@ export function RankingWorkspace() {
               </div>
             )}
           </section>
+
+          {/* Contador de palavra / expressão específica com múltiplas grafias */}
+          {selectedAnimeId && (
+            <section className="rounded-2xl border border-zinc-800/90 bg-zinc-900/40 p-5 space-y-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+                    <Hash className="h-4 w-4 text-rose-400" />
+                    Contar palavra ou expressão específica neste anime
+                  </h2>
+                  <p className="mt-0.5 text-xs text-zinc-400">
+                    Ideal para termos compostos ou frases inteiras (ex:{" "}
+                    <span className="font-jp text-zinc-300">
+                      デスノート, デス・ノート
+                    </span>{" "}
+                    ou{" "}
+                    <span className="font-jp text-zinc-300">
+                      死神, しにがみ, シニガミ
+                    </span>
+                    ). Separe várias grafias por vírgula para somar tudo junto.
+                  </p>
+                </div>
+              </div>
+
+              <form
+                onSubmit={handleCountCustomTerm}
+                className="flex flex-col gap-2.5 sm:flex-row"
+              >
+                <div className="relative flex-1">
+                  <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-zinc-500" />
+                  <input
+                    type="text"
+                    value={customTermInput}
+                    onChange={(e) => setCustomTermInput(e.target.value)}
+                    placeholder="Ex: デスノート, デス・ノート  ou  僕, ぼく, ボク"
+                    className="font-jp w-full rounded-xl border border-zinc-800 bg-zinc-950 py-2.5 pl-10 pr-9 text-sm text-zinc-100 placeholder:text-zinc-500 focus:border-rose-500 focus:outline-none"
+                  />
+                  {customTermInput && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCustomTermInput("");
+                        setCustomTermResult(null);
+                        setCustomTermError("");
+                      }}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded p-1 text-zinc-500 hover:text-zinc-200 cursor-pointer"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  )}
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={countingTerm || !customTermInput.trim()}
+                  className="inline-flex items-center justify-center gap-2 rounded-xl bg-zinc-100 px-5 py-2.5 text-xs font-semibold text-zinc-950 transition-colors hover:bg-white disabled:opacity-40 cursor-pointer"
+                >
+                  {countingTerm ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Hash className="h-4 w-4" />
+                  )}
+                  Contar
+                </button>
+              </form>
+
+              {customTermError && (
+                <p className="text-xs text-rose-400">{customTermError}</p>
+              )}
+
+              {customTermResult && (
+                <div className="rounded-xl border border-zinc-800 bg-zinc-950/80 p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-baseline gap-3">
+                      <span className="font-mono text-2xl font-bold text-rose-400">
+                        {customTermResult.totalCount.toLocaleString("pt-BR")}x
+                      </span>
+                      <span className="text-xs text-zinc-300">
+                        em{" "}
+                        <strong className="text-zinc-100">
+                          {customTermResult.episodeCount}/
+                          {customTermResult.totalEpisodes}
+                        </strong>{" "}
+                        episódios ({customTermResult.matchingLines.toLocaleString("pt-BR")}{" "}
+                        {customTermResult.matchingLines === 1 ? "fala" : "falas"})
+                      </span>
+                      <span className="font-mono text-[11px] text-zinc-500">
+                        · {customTermResult.tookMs} ms
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={copyCustomTermSummary}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800 cursor-pointer"
+                      >
+                        {copiedCustomTerm ? (
+                          <>
+                            <Check className="h-3.5 w-3.5 text-emerald-400" />
+                            Copiado!
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3.5 w-3.5" />
+                            Copiar dado
+                          </>
+                        )}
+                      </button>
+
+                      {customTermResult.breakdown[0] && (
+                        <Link
+                          href={`/?q=${encodeURIComponent(customTermResult.breakdown[0].form)}&animeId=${selectedAnimeId}`}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600/20 px-2.5 py-1.5 text-xs font-medium text-rose-300 ring-1 ring-inset ring-rose-500/40 hover:bg-rose-600/30"
+                        >
+                          <Search className="h-3.5 w-3.5" />
+                          Ver cenas
+                        </Link>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Detalhamento por grafia */}
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <span className="text-zinc-500">Por grafia:</span>
+                    {customTermResult.breakdown.map((b) => (
+                      <Link
+                        key={b.form}
+                        href={`/?q=${encodeURIComponent(b.form)}&animeId=${selectedAnimeId}`}
+                        title={`Buscar cenas com "${b.form}"`}
+                        className="font-jp inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-zinc-200 hover:border-rose-500/40 hover:text-rose-300"
+                      >
+                        <span>{b.form}</span>
+                        <span className="font-mono text-[11px] font-semibold text-rose-400">
+                          {b.count}x
+                        </span>
+                      </Link>
+                    ))}
+                  </div>
+
+                  {/* Top episódios onde mais apareceu */}
+                  {customTermResult.topEpisodes.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-2 border-t border-zinc-800/70 pt-2.5 text-xs">
+                      <span className="text-zinc-500">
+                        Episódios com mais ocorrências:
+                      </span>
+                      {customTermResult.topEpisodes.map((ep) => {
+                        const sLabel =
+                          ep.season === 0
+                            ? "OVA"
+                            : `S${String(ep.season).padStart(2, "0")}`;
+                        const epLabel = `EP ${String(ep.episodeNumber).padStart(2, "0")}`;
+                        const topForm =
+                          customTermResult.breakdown[0]?.form ?? "";
+                        return (
+                          <Link
+                            key={ep.episodeId}
+                            href={`/episodes/${ep.episodeId}${topForm ? `?q=${encodeURIComponent(topForm)}` : ""}`}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-800 bg-zinc-900/80 px-2.5 py-1 font-mono text-[11px] text-zinc-300 hover:border-rose-500/40 hover:text-rose-300"
+                          >
+                            <BookOpen className="h-3 w-3 text-zinc-500" />
+                            <span>
+                              {sLabel} {epLabel}
+                            </span>
+                            <span className="font-semibold text-rose-400">
+                              {ep.count}x
+                            </span>
+                          </Link>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+            </section>
+          )}
 
           {rankingError && (
             <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-4 text-sm text-rose-300">

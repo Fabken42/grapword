@@ -6,6 +6,7 @@ import {
   katakanaToHiragana,
   mergeStoredWordStats,
 } from "../tokenizer";
+import { countCustomTermsInLines } from "../termCounter";
 import type { IWordStatEntry } from "@/models/AnimeWordStats";
 
 test("katakanaToHiragana converts katakana to hiragana accurately", () => {
@@ -191,4 +192,46 @@ test("extractEpisodeWordCounts ignores speaker labels like （オールマイト
   for (const tok of allMightTokens) {
     assert.equal(tok.count, 1, `Expected ${tok.word} count to be 1, got ${tok.count}`);
   }
+});
+
+test("countCustomTermsInLines counts compound phrases, multiple spellings, repeated occurrences, and ignores non-spoken lines", () => {
+  const result = countCustomTermsInLines(
+    [
+      {
+        episodeId: "ep1",
+        season: 1,
+        episodeNumber: 1,
+        text: "これがデスノート…デスノートだ！",
+      },
+      {
+        episodeId: "ep1",
+        season: 1,
+        episodeNumber: 1,
+        text: "（デスノート）ここは無視される",
+      },
+      {
+        episodeId: "ep2",
+        season: 1,
+        episodeNumber: 2,
+        text: "デス・ノートを手に入れた。",
+      },
+      {
+        episodeId: "ep2",
+        season: 1,
+        episodeNumber: 2,
+        text: "♪デスノートの歌♪",
+      },
+    ],
+    ["デスノート, デス・ノート"]
+  );
+
+  assert.equal(result.totalCount, 3);
+  assert.equal(result.matchingLines, 2);
+  assert.equal(result.episodeCount, 2);
+  assert.deepEqual(result.breakdown, [
+    { form: "デスノート", count: 2 },
+    { form: "デス・ノート", count: 1 },
+  ]);
+  assert.equal(result.topEpisodes[0].episodeNumber, 1);
+  assert.equal(result.topEpisodes[0].count, 2);
 });
