@@ -11,12 +11,34 @@ export interface ParsedFilenameInfo {
  *  - "第12話 タイトル.srt" -> { season: 1, episodeNumber: 12 }
  *  - "01.srt" -> { season: 1, episodeNumber: 1 }
  */
+function detectSeasonFromText(text: string): number | null {
+  const explicitSeason = text.match(
+    /(?:^|[\s._\-[(\\/])(?:Season|S)\s*0*(\d{1,2})(?=$|[\s._\-\])\\/]|E\d)/i
+  );
+  if (explicitSeason) {
+    return Number(explicitSeason[1]);
+  }
+
+  const jpSeason = text.match(/(?:S|Season\s*|第)\s*0*(\d{1,2})\s*期/i);
+  if (jpSeason) {
+    return Number(jpSeason[1]);
+  }
+
+  return null;
+}
+
 export function parseEpisodeFromFilename(
   filename: string,
   fallbackEpisode = 1
 ): ParsedFilenameInfo {
+  const normalizedPath = filename.replace(/\\/g, "/");
+  const slashIdx = normalizedPath.lastIndexOf("/");
+  const dirPart = slashIdx >= 0 ? normalizedPath.slice(0, slashIdx) : "";
+  const baseFilename =
+    slashIdx >= 0 ? normalizedPath.slice(slashIdx + 1) : normalizedPath;
+
   // Remove extensão
-  let name = filename.replace(/\.[^.]+$/, "");
+  let name = baseFilename.replace(/\.[^.]+$/, "");
 
   // Remove tags de idioma no final (.ja, .jp, .jpn)
   name = name.replace(/[._-](ja|jp|jpn|japanese)$/i, "");
@@ -37,45 +59,55 @@ export function parseEpisodeFromFilename(
     };
   }
 
-  // 2) Padrão japonês: 第12話 ou 12話 ou #12
-  const jpMatch = name.match(/第?\s*(\d{1,4})\s*話/);
+  // Detecta temporada no nome do arquivo ou pasta pai (ex: "Season 2/05.srt", "Anime S2 - 05.srt", "第2期 第05話")
+  const detectedSeason =
+    detectSeasonFromText(name) ?? (dirPart ? detectSeasonFromText(dirPart) : null) ?? 1;
+
+  // Remove marcadores de temporada do texto antes de buscar número isolado de episódio
+  const nameWithoutSeason = name
+    .replace(/(?:^|[\s._\-[(])(?:Season\s*|S)0*\d{1,2}(?=$|[\s._\-\])])/gi, " ")
+    .replace(/(?:S|Season\s*|第)\s*0*\d{1,2}\s*期/gi, " ");
+
+  // 2) Padrão japonês: 第12話 ou 12話
+  const jpMatch = nameWithoutSeason.match(/第?\s*(\d{1,4})\s*話/);
   if (jpMatch) {
-    const seasonMatch = name.match(/(?:S|Season\s*|第)(\d{1,2})期/i);
     return {
-      season: seasonMatch ? Number(seasonMatch[1]) : 1,
+      season: detectedSeason,
       episodeNumber: Number(jpMatch[1]),
     };
   }
 
   // 3) Padrão EP05 / Episode 05 / E05
-  const epMatch = name.match(/(?:EP|Episode|E)\s*[_.-]?\s*(\d{1,4})/i);
+  const epMatch = nameWithoutSeason.match(/(?:EP|Episode|E)\s*[_.-]?\s*(\d{1,4})/i);
   if (epMatch) {
     return {
-      season: 1,
+      season: detectedSeason,
       episodeNumber: Number(epMatch[1]),
     };
   }
 
   // 4) Padrão "- 05" ou "_05" (muito comum em releases de anime)
-  const dashMatch = name.match(/[-_#\s]+(\d{1,4})(?:\s*v\d)?(?:\s*[\[(]|$)/i);
+  const dashMatch = nameWithoutSeason.match(
+    /[-_#\s]+(\d{1,4})(?:\s*v\d)?(?:\s*[\[(]|$)/i
+  );
   if (dashMatch) {
     return {
-      season: 1,
+      season: detectedSeason,
       episodeNumber: Number(dashMatch[1]),
     };
   }
 
   // 5) Último recurso: primeiro número isolado de 1 a 4 dígitos
-  const numMatch = name.match(/(?:^|\D)(\d{1,4})(?:\D|$)/);
+  const numMatch = nameWithoutSeason.match(/(?:^|\D)(\d{1,4})(?:\D|$)/);
   if (numMatch) {
     return {
-      season: 1,
+      season: detectedSeason,
       episodeNumber: Number(numMatch[1]),
     };
   }
 
   return {
-    season: 1,
+    season: detectedSeason,
     episodeNumber: fallbackEpisode,
   };
 }

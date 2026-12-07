@@ -39,8 +39,12 @@ export async function POST(request: NextRequest, context: RouteContext) {
 
     try {
       const body = await request.json();
-      offset = Math.max(0, Number(body?.offset) || 0);
-      batchSize = Math.min(30, Math.max(1, Number(body?.batchSize) || 15));
+      const rawOffset = Number(body?.offset);
+      const rawBatch = Number(body?.batchSize);
+      offset = Number.isFinite(rawOffset) ? Math.max(0, Math.trunc(rawOffset)) : 0;
+      batchSize = Number.isFinite(rawBatch)
+        ? Math.min(30, Math.max(1, Math.trunc(rawBatch)))
+        : 15;
     } catch {
       // defaults
     }
@@ -74,7 +78,9 @@ export async function POST(request: NextRequest, context: RouteContext) {
         .lean();
 
       let changed = false;
+      let epLinesRemoved = 0;
       const cleanedDocs: Array<{
+        _id: mongoose.Types.ObjectId;
         a: mongoose.Types.ObjectId;
         epId: mongoose.Types.ObjectId;
         s: number;
@@ -85,6 +91,11 @@ export async function POST(request: NextRequest, context: RouteContext) {
         t: string;
         sp?: string;
       }> = [];
+      const inPlaceUpdates: Array<{
+        _id: mongoose.Types.ObjectId;
+        t: string;
+        sp?: string;
+      }> = [];
 
       for (const line of existingLines) {
         const parsed = parseSpokenSubtitleLine(line.t);
@@ -92,16 +103,25 @@ export async function POST(request: NextRequest, context: RouteContext) {
 
         if (!parsed.text) {
           changed = true;
+          epLinesRemoved += 1;
           linesRemoved += 1;
           continue;
         }
 
-        if (parsed.text !== line.t || resolvedSpeaker !== (line.sp ?? "")) {
+        const lineModified =
+          parsed.text !== line.t || resolvedSpeaker !== (line.sp ?? "");
+        if (lineModified) {
           changed = true;
           linesCleaned += 1;
+          inPlaceUpdates.push({
+            _id: line._id,
+            t: parsed.text,
+            ...(resolvedSpeaker ? { sp: resolvedSpeaker } : {}),
+          });
         }
 
         cleanedDocs.push({
+          _id: line._id,
           a: line.a,
           epId: line.epId,
           s: line.s,
@@ -116,14 +136,30 @@ export async function POST(request: NextRequest, context: RouteContext) {
 
       if (changed) {
         episodesModified += 1;
-        await SubtitleLine.deleteMany({ epId: ep._id });
-        if (cleanedDocs.length > 0) {
-          await SubtitleLine.insertMany(cleanedDocs, { ordered: false });
+        if (epLinesRemoved === 0 && inPlaceUpdates.length > 0) {
+          // Nenhuma linha foi removida (índices `i` intactos): atualiza in-place sem janela de deleção
+          await SubtitleLine.bulkWrite(
+            inPlaceUpdates.map((upd) => ({
+              updateOne: {
+                filter: { _id: upd._id },
+                update: upd.sp
+                  ? { $set: { t: upd.t, sp: upd.sp } }
+                  : { $set: { t: upd.t }, $unset: { sp: "" } },
+              },
+            })),
+            { ordered: false }
+          );
+        } else {
+          // Preserva os `_id` originais para não quebrar referências em Bookmarks (`lineId`)
+          await SubtitleLine.deleteMany({ epId: ep._id });
+          if (cleanedDocs.length > 0) {
+            await SubtitleLine.insertMany(cleanedDocs, { ordered: false });
+          }
+          await Episode.updateOne(
+            { _id: ep._id },
+            { $set: { lineCount: cleanedDocs.length } }
+          );
         }
-        await Episode.updateOne(
-          { _id: ep._id },
-          { $set: { lineCount: cleanedDocs.length } }
-        );
       }
     }
 

@@ -35,7 +35,16 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Não autorizado" }, { status: 401 });
     }
 
-    const body = await request.json();
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch {
+      return NextResponse.json(
+        { error: "Corpo da requisição JSON inválido." },
+        { status: 400 }
+      );
+    }
+
     const parsed = createAliasSchema.safeParse(body);
     if (!parsed.success) {
       return NextResponse.json(
@@ -44,7 +53,8 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    if (parsed.data.source === parsed.data.target) {
+    const { source, target } = parsed.data;
+    if (source === target) {
       return NextResponse.json(
         { error: "A origem e o destino precisam ser diferentes." },
         { status: 400 }
@@ -53,9 +63,32 @@ export async function POST(request: NextRequest) {
 
     await connectDB();
 
+    // Evita criar ciclos de unificação (ex: A -> B e B -> A)
+    const existingAliases = await WordAlias.find({})
+      .select({ source: 1, target: 1 })
+      .lean();
+    const nextMap = new Map<string, string>();
+    for (const a of existingAliases) {
+      nextMap.set(a.source, a.target);
+    }
+    let cursor: string | undefined = target;
+    const visited = new Set<string>([source]);
+    while (cursor) {
+      if (visited.has(cursor)) {
+        return NextResponse.json(
+          {
+            error: `Regra inválida: criaria um ciclo de unificação envolvendo "${source}" e "${target}".`,
+          },
+          { status: 400 }
+        );
+      }
+      visited.add(cursor);
+      cursor = nextMap.get(cursor);
+    }
+
     const item = await WordAlias.findOneAndUpdate(
-      { source: parsed.data.source },
-      { $set: { target: parsed.data.target } },
+      { source },
+      { $set: { target } },
       { upsert: true, new: true }
     ).lean();
 

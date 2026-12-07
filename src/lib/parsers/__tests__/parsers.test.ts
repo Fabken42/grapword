@@ -6,7 +6,11 @@ import {
   parseSpokenSubtitleLine,
 } from "../cleanText";
 import { parseEpisodeFromFilename } from "../filename";
-import { formatTimestamp, formatFullTimestamp } from "../time";
+import {
+  formatTimestamp,
+  formatFullTimestamp,
+  parseSrtOrVttTime,
+} from "../time";
 
 test("cleanJapaneseSubtitleText removes ASS tags, HTML ruby furigana and inline furigana", () => {
   assert.equal(
@@ -169,10 +173,33 @@ test("parseEpisodeFromFilename detects episode and season from real anime filena
     parseEpisodeFromFilename("01.srt"),
     { season: 1, episodeNumber: 1 }
   );
+  assert.deepEqual(
+    parseEpisodeFromFilename("Season 2/05.srt"),
+    { season: 2, episodeNumber: 5 }
+  );
+  assert.deepEqual(
+    parseEpisodeFromFilename("My Hero Academia S3 - 08.ass"),
+    { season: 3, episodeNumber: 8 }
+  );
+  assert.deepEqual(
+    parseEpisodeFromFilename("進撃の巨人 第2期 第04話.srt"),
+    { season: 2, episodeNumber: 4 }
+  );
 });
 
-test("time formatting utilities produce expected strings", () => {
+test("parseSrt handles whitespace-only blank lines and CR line endings", () => {
+  const srt = "1\r00:00:01,000 --> 00:00:03,000\rおはよう！\r   \r2\r00:00:04,000 --> 00:00:06,000\rこんにちは！";
+  const result = parseSubtitleContent("mac.srt", srt);
+  assert.equal(result.lines.length, 2);
+  assert.equal(result.lines[0].text, "おはよう！");
+  assert.equal(result.lines[1].text, "こんにちは！");
+});
+
+test("time formatting and parsing utilities validate invalid inputs", () => {
   assert.equal(formatTimestamp(72300), "01:12");
   assert.equal(formatTimestamp(3665000), "1:01:05");
   assert.equal(formatFullTimestamp(72300), "00:01:12.300");
+  assert.equal(parseSrtOrVttTime("-00:01:00,000"), null);
+  assert.equal(parseSrtOrVttTime("00:-01:00,000"), null);
+  assert.equal(parseSrtOrVttTime("Infinity:00"), null);
 });

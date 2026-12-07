@@ -65,7 +65,16 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Não autorizado" }, { status: 401 });
     }
 
-    const body = await request.json();
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch {
+      return NextResponse.json(
+        { error: "Corpo da requisição JSON inválido." },
+        { status: 400 }
+      );
+    }
+
     const parsed = createBookmarkSchema.safeParse(body);
     if (!parsed.success) {
       return NextResponse.json(
@@ -74,14 +83,26 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    const data = parsed.data;
+    if (
+      !mongoose.Types.ObjectId.isValid(data.animeId) ||
+      !mongoose.Types.ObjectId.isValid(data.episodeId)
+    ) {
+      return NextResponse.json(
+        { error: "IDs de anime ou episódio inválidos." },
+        { status: 400 }
+      );
+    }
+
+    const lineObjectId =
+      data.lineId && mongoose.Types.ObjectId.isValid(data.lineId)
+        ? new mongoose.Types.ObjectId(data.lineId)
+        : undefined;
+
     await connectDB();
 
-    const data = parsed.data;
-    const bookmark = await Bookmark.create({
-      lineId:
-        data.lineId && mongoose.Types.ObjectId.isValid(data.lineId)
-          ? new mongoose.Types.ObjectId(data.lineId)
-          : undefined,
+    const payload = {
+      lineId: lineObjectId,
       animeId: new mongoose.Types.ObjectId(data.animeId),
       episodeId: new mongoose.Types.ObjectId(data.episodeId),
       animeTitle: data.animeTitle,
@@ -95,7 +116,16 @@ export async function POST(request: NextRequest) {
       query: data.query,
       videoTag: data.videoTag,
       note: data.note,
-    });
+    };
+
+    // Evita duplicar bookmarks para a mesma fala (atualiza tag/nota se já existir)
+    const bookmark = lineObjectId
+      ? await Bookmark.findOneAndUpdate(
+          { lineId: lineObjectId },
+          { $set: payload },
+          { upsert: true, new: true }
+        ).lean()
+      : await Bookmark.create(payload);
 
     return NextResponse.json({ bookmark }, { status: 201 });
   } catch (error) {

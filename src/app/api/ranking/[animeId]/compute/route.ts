@@ -38,8 +38,9 @@ export async function POST(request: NextRequest, context: RouteContext) {
     try {
       const body = await request.json();
       reset = Boolean(body?.reset);
-      if (body?.batchSize) {
-        batchSize = Math.min(20, Math.max(1, Number(body.batchSize) || 10));
+      const rawBatch = Number(body?.batchSize);
+      if (Number.isFinite(rawBatch) && rawBatch > 0) {
+        batchSize = Math.min(20, Math.max(1, Math.trunc(rawBatch)));
       }
     } catch {
       // Body vazio é aceito com defaults
@@ -76,7 +77,12 @@ export async function POST(request: NextRequest, context: RouteContext) {
 
     let statsDoc = await AnimeWordStats.findOne({ animeId: animeObjectId });
 
-    if (reset || !statsDoc || statsDoc.stale) {
+    const validEpisodeIdSet = new Set(allEpisodes.map((ep) => String(ep._id)));
+    const hasDeletedProcessedEpisodes =
+      statsDoc !== null &&
+      statsDoc.processedEpisodeIds.some((epId) => !validEpisodeIdSet.has(String(epId)));
+
+    if (reset || !statsDoc || statsDoc.stale || hasDeletedProcessedEpisodes) {
       if (!statsDoc) {
         statsDoc = new AnimeWordStats({
           animeId: animeObjectId,
@@ -108,7 +114,7 @@ export async function POST(request: NextRequest, context: RouteContext) {
       }
       return NextResponse.json({
         done: true,
-        processedEpisodes: statsDoc.processedEpisodeIds.length,
+        processedEpisodes: processedSet.size,
         totalEpisodes,
         batchProcessed: 0,
         totalTokens: statsDoc.totalTokens,
@@ -153,21 +159,41 @@ export async function POST(request: NextRequest, context: RouteContext) {
 
     statsDoc.words = merged;
     statsDoc.totalTokens += totalTokens;
-    statsDoc.processedEpisodeIds.push(...batchIds);
+    for (const id of batchIds) {
+      if (!processedSet.has(String(id))) {
+        statsDoc.processedEpisodeIds.push(id);
+        processedSet.add(String(id));
+      }
+    }
     statsDoc.stale = false;
     await statsDoc.save();
 
-    const done = statsDoc.processedEpisodeIds.length >= totalEpisodes;
+    const done = pendingEpisodeIds.length <= batchIds.length;
 
     return NextResponse.json({
       done,
-      processedEpisodes: statsDoc.processedEpisodeIds.length,
+      processedEpisodes: processedSet.size,
       totalEpisodes,
       batchProcessed: batchIds.length,
       totalTokens: statsDoc.totalTokens,
     });
   } catch (error) {
     console.error("[POST /api/ranking/[animeId]/compute]", error);
+    const isConflict =
+      error instanceof mongoose.Error.VersionError ||
+      (typeof error === "object" &&
+        error !== null &&
+        "code" in error &&
+        (error as { code?: number }).code === 11000);
+    if (isConflict) {
+      return NextResponse.json(
+        {
+          error:
+            "Cálculo de ranking já está em andamento para este anime. Aguarde concluir e tente novamente.",
+        },
+        { status: 409 }
+      );
+    }
     return NextResponse.json(
       {
         error:

@@ -76,35 +76,56 @@ export function buildAnimeRanking(
     totalEpisodes = Number.MAX_SAFE_INTEGER,
   } = options;
 
-  // Mapa de aliases manuais (source -> target)
-  const aliasMap = new Map<string, string>();
+  // Mapa de aliases manuais (source -> target) com resolução transitiva e proteção contra ciclos
+  const rawAliasMap = new Map<string, string>();
   for (const a of aliases) {
-    if (a.source && a.target && a.source !== a.target) {
-      aliasMap.set(a.source.trim(), a.target.trim());
+    const src = a.source?.trim();
+    const dst = a.target?.trim();
+    if (src && dst && src !== dst) {
+      rawAliasMap.set(src, dst);
     }
   }
 
-  // Passo 1: Agrega entradas iniciais aplicando aliases manuais
+  const resolveAlias = (word: string): string => {
+    let current = word;
+    const visited = new Set<string>([current]);
+    while (rawAliasMap.has(current)) {
+      const next = rawAliasMap.get(current)!;
+      if (visited.has(next)) break;
+      visited.add(next);
+      current = next;
+    }
+    return current;
+  };
+
+  // Passo 1: Agrega entradas iniciais aplicando aliases manuais independente da ordem de entrada
+  // Primeiro processa entradas não-aliased (canônicas), depois entradas aliased para garantir mesclagem consistente
   const initialGroups = new Map<string, WorkingGroup>();
+  const canonicalEntries: IWordStatEntry[] = [];
+  const aliasedEntries: Array<{ entry: IWordStatEntry; mappedWord: string }> = [];
 
   for (const entry of rawWords) {
-    const mappedWord = aliasMap.get(entry.w) ?? entry.w;
-    const isAliased = mappedWord !== entry.w;
-    const key = isAliased ? `${mappedWord}\u0000*` : `${mappedWord}\u0000${entry.p}`;
+    const mappedWord = resolveAlias(entry.w);
+    if (mappedWord === entry.w) {
+      canonicalEntries.push(entry);
+    } else {
+      aliasedEntries.push({ entry, mappedWord });
+    }
+  }
 
-    // Se já existe um grupo com esse target + POS exato, reaproveita-o
+  const upsertEntry = (
+    entry: IWordStatEntry,
+    mappedWord: string,
+    isAliased: boolean
+  ) => {
     let targetGroup = initialGroups.get(`${mappedWord}\u0000${entry.p}`);
     if (!targetGroup && isAliased) {
-      // Procura qualquer grupo já existente com o mesmo mappedWord
       for (const g of initialGroups.values()) {
         if (g.word === mappedWord) {
           targetGroup = g;
           break;
         }
       }
-    }
-    if (!targetGroup) {
-      targetGroup = initialGroups.get(key);
     }
 
     const normalizedReading =
@@ -136,6 +157,13 @@ export function buildAnimeRanking(
         variants,
       });
     }
+  };
+
+  for (const entry of canonicalEntries) {
+    upsertEntry(entry, entry.w, false);
+  }
+  for (const { entry, mappedWord } of aliasedEntries) {
+    upsertEntry(entry, mappedWord, true);
   }
 
   let groups = Array.from(initialGroups.values());

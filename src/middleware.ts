@@ -29,7 +29,8 @@ export async function middleware(request: NextRequest) {
     }
 
     const loginUrl = new URL("/login", request.url);
-    loginUrl.searchParams.set("callbackUrl", pathname);
+    const fullCallback = `${pathname}${request.nextUrl.search}`;
+    loginUrl.searchParams.set("callbackUrl", fullCallback);
     return NextResponse.redirect(loginUrl);
   }
 

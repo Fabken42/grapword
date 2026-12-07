@@ -37,7 +37,16 @@ export async function POST(request: NextRequest, context: RouteContext) {
       );
     }
 
-    const body = await request.json();
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch {
+      return NextResponse.json(
+        { error: "Corpo da requisição JSON inválido." },
+        { status: 400 }
+      );
+    }
+
     const parsed = countTermsSchema.safeParse(body);
     if (!parsed.success) {
       return NextResponse.json(

@@ -128,7 +128,9 @@ export function SearchWorkspace() {
   const searchParams = useSearchParams();
   const initialQuery = searchParams.get("q") ?? "";
   const initialAnimeId = searchParams.get("animeId") ?? "";
-  const didAutoSearchRef = useRef(false);
+  const lastUrlKeyRef = useRef<string>("");
+  const searchAbortRef = useRef<AbortController | null>(null);
+  const sceneAbortRef = useRef<AbortController | null>(null);
 
   const [animes, setAnimes] = useState<AnimeOption[]>([]);
   const [loadingAnimes, setLoadingAnimes] = useState(true);
@@ -141,6 +143,7 @@ export function SearchWorkspace() {
   const [query, setQuery] = useState(initialQuery);
   const [submittedQuery, setSubmittedQuery] = useState("");
   const [mode, setMode] = useState<"smart" | "exact">("smart");
+  const [sortBy, setSortBy] = useState<"episodes" | "relevance">("episodes");
   const [contextRadius, setContextRadius] = useState<number>(1);
 
   const [searchData, setSearchData] = useState<SearchResponse | null>(null);
@@ -154,6 +157,7 @@ export function SearchWorkspace() {
     match: SearchMatch;
     lines: EpisodeTranscriptLine[];
     loading: boolean;
+    error?: string;
   } | null>(null);
 
   // Modal de salvar cena (bookmark)
@@ -162,6 +166,7 @@ export function SearchWorkspace() {
     videoTag: string;
     note: string;
     saving: boolean;
+    error?: string;
   } | null>(null);
 
   useEffect(() => {
@@ -187,10 +192,15 @@ export function SearchWorkspace() {
       targetPage = 1,
       targetMode = mode,
       targetAnimes = selectedAnimeIds,
-      targetContext = contextRadius
+      targetContext = contextRadius,
+      targetSort = sortBy
     ) => {
       const cleaned = targetQuery.trim();
       if (!cleaned) return;
+
+      searchAbortRef.current?.abort();
+      const controller = new AbortController();
+      searchAbortRef.current = controller;
 
       setSearching(true);
       setError("");
@@ -200,6 +210,7 @@ export function SearchWorkspace() {
         const params = new URLSearchParams({
           q: cleaned,
           mode: targetMode,
+          sort: targetSort,
           page: String(targetPage),
           limit: "25",
           context: String(targetContext),
@@ -209,7 +220,9 @@ export function SearchWorkspace() {
           params.set("animeIds", targetAnimes.join(","));
         }
 
-        const res = await fetch(`/api/search?${params.toString()}`);
+        const res = await fetch(`/api/search?${params.toString()}`, {
+          signal: controller.signal,
+        });
         const data = await res.json();
 
         if (!res.ok) {
@@ -218,23 +231,53 @@ export function SearchWorkspace() {
 
         setSearchData(data);
       } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          return;
+        }
         setError(err instanceof Error ? err.message : "Erro na busca.");
       } finally {
-        setSearching(false);
+        if (searchAbortRef.current === controller) {
+          setSearching(false);
+        }
       }
     },
-    [mode, selectedAnimeIds, contextRadius]
+    [mode, selectedAnimeIds, contextRadius, sortBy]
   );
 
   // Dispara busca automática quando vier de um link do Ranking (/?q=...&animeId=...)
   useEffect(() => {
-    if (didAutoSearchRef.current) return;
+    const urlKey = `${initialQuery}\u0000${initialAnimeId}`;
+    if (urlKey === lastUrlKeyRef.current) return;
+    lastUrlKeyRef.current = urlKey;
+
     if (initialQuery.trim()) {
-      didAutoSearchRef.current = true;
       const targetAnimes = initialAnimeId ? [initialAnimeId] : [];
-      executeSearch(initialQuery, 1, "smart", targetAnimes, 1);
+      setQuery(initialQuery);
+      setSelectedAnimeIds(targetAnimes);
+      executeSearch(initialQuery, 1, "smart", targetAnimes, 1, "episodes");
     }
   }, [initialQuery, initialAnimeId, executeSearch]);
+
+  // Cancela requisições pendentes ao desmontar
+  useEffect(() => {
+    return () => {
+      searchAbortRef.current?.abort();
+      sceneAbortRef.current?.abort();
+    };
+  }, []);
+
+  // Fecha modais com Escape
+  useEffect(() => {
+    if (!sceneModal && !bookmarkModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setSceneModal(null);
+        setBookmarkModal(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [sceneModal, bookmarkModal]);
 
   function handleSearchSubmit(e: FormEvent) {
     e.preventDefault();
@@ -258,19 +301,41 @@ export function SearchWorkspace() {
   }
 
   async function openFullScene(match: SearchMatch) {
+    sceneAbortRef.current?.abort();
+    const controller = new AbortController();
+    sceneAbortRef.current = controller;
+
     setSceneModal({ match, lines: [], loading: true });
     try {
       const res = await fetch(
-        `/api/episodes/${match.episodeId}?around=${match.lineIndex}&window=15`
+        `/api/episodes/${match.episodeId}?around=${match.lineIndex}&window=15`,
+        { signal: controller.signal }
       );
       const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Não foi possível carregar o trecho.");
+      }
       setSceneModal({
         match,
         lines: data.lines ?? [],
         loading: false,
       });
-    } catch {
-      setSceneModal((prev) => (prev ? { ...prev, loading: false } : null));
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return;
+      }
+      setSceneModal((prev) =>
+        prev
+          ? {
+              ...prev,
+              loading: false,
+              error:
+                err instanceof Error
+                  ? err.message
+                  : "Erro ao carregar falas do episódio.",
+            }
+          : null
+      );
     }
   }
 
@@ -278,7 +343,9 @@ export function SearchWorkspace() {
     e.preventDefault();
     if (!bookmarkModal) return;
 
-    setBookmarkModal((prev) => (prev ? { ...prev, saving: true } : null));
+    setBookmarkModal((prev) =>
+      prev ? { ...prev, saving: true, error: undefined } : null
+    );
     const { match, videoTag, note } = bookmarkModal;
 
     try {
@@ -303,23 +370,34 @@ export function SearchWorkspace() {
         }),
       });
 
-      if (res.ok) {
-        const data = await res.json();
-        const newBookmarkId = data.bookmark?._id ?? "saved";
-        setSearchData((prev) =>
-          prev
-            ? {
-                ...prev,
-                results: prev.results.map((r) =>
-                  r.id === match.id ? { ...r, bookmarkId: newBookmarkId } : r
-                ),
-              }
-            : prev
-        );
-        setBookmarkModal(null);
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Não foi possível salvar a cena.");
       }
-    } finally {
-      setBookmarkModal((prev) => (prev ? { ...prev, saving: false } : null));
+
+      const newBookmarkId = data.bookmark?._id ?? "saved";
+      setSearchData((prev) =>
+        prev
+          ? {
+              ...prev,
+              results: prev.results.map((r) =>
+                r.id === match.id ? { ...r, bookmarkId: newBookmarkId } : r
+              ),
+            }
+          : prev
+      );
+      setBookmarkModal(null);
+    } catch (err) {
+      setBookmarkModal((prev) =>
+        prev
+          ? {
+              ...prev,
+              saving: false,
+              error:
+                err instanceof Error ? err.message : "Erro ao salvar cena.",
+            }
+          : null
+      );
     }
   }
 
@@ -461,23 +539,58 @@ export function SearchWorkspace() {
                   }`}
             </button>
 
-            {/* Contexto antes/depois */}
-            <div className="flex items-center gap-2 text-xs text-zinc-400 ml-auto">
-              <span>Contexto:</span>
-              <select
-                value={contextRadius}
-                onChange={(e) => {
-                  const val = Number(e.target.value);
-                  setContextRadius(val);
-                  if (submittedQuery)
-                    executeSearch(submittedQuery, 1, mode, selectedAnimeIds, val);
-                }}
-                className="rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 focus:border-rose-500 focus:outline-none"
-              >
-                <option value={0}>Sem contexto</option>
-                <option value={1}>±1 fala</option>
-                <option value={2}>±2 falas</option>
-              </select>
+            {/* Ordenação + Contexto antes/depois */}
+            <div className="flex flex-wrap items-center gap-3 text-xs text-zinc-400 ml-auto">
+              <div className="flex items-center gap-1.5">
+                <span>Ordenar:</span>
+                <select
+                  value={sortBy}
+                  onChange={(e) => {
+                    const val =
+                      e.target.value === "relevance" ? "relevance" : "episodes";
+                    setSortBy(val);
+                    if (submittedQuery) {
+                      executeSearch(
+                        submittedQuery,
+                        1,
+                        mode,
+                        selectedAnimeIds,
+                        contextRadius,
+                        val
+                      );
+                    }
+                  }}
+                  className="rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 focus:border-rose-500 focus:outline-none"
+                >
+                  <option value="episodes">Ordem dos episódios</option>
+                  <option value="relevance">Relevância</option>
+                </select>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <span>Contexto:</span>
+                <select
+                  value={contextRadius}
+                  onChange={(e) => {
+                    const val = Number(e.target.value);
+                    setContextRadius(val);
+                    if (submittedQuery)
+                      executeSearch(
+                        submittedQuery,
+                        1,
+                        mode,
+                        selectedAnimeIds,
+                        val,
+                        sortBy
+                      );
+                  }}
+                  className="rounded-lg border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 focus:border-rose-500 focus:outline-none"
+                >
+                  <option value={0}>Sem contexto</option>
+                  <option value={1}>±1 fala</option>
+                  <option value={2}>±2 falas</option>
+                </select>
+              </div>
             </div>
           </div>
 
@@ -492,7 +605,15 @@ export function SearchWorkspace() {
                   {anime.title}
                   <button
                     type="button"
-                    onClick={() => toggleAnime(anime._id)}
+                    onClick={() => {
+                      const nextIds = selectedAnimeIds.filter(
+                        (id) => id !== anime._id
+                      );
+                      setSelectedAnimeIds(nextIds);
+                      if (submittedQuery) {
+                        executeSearch(submittedQuery, 1, mode, nextIds);
+                      }
+                    }}
                     className="rounded-full p-0.5 hover:bg-rose-500/30 cursor-pointer"
                   >
                     <X className="h-3 w-3" />
@@ -928,6 +1049,10 @@ export function SearchWorkspace() {
                   <Loader2 className="h-5 w-5 animate-spin mr-2" />
                   Carregando falas do episódio...
                 </div>
+              ) : sceneModal.error ? (
+                <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-4 text-center text-xs text-rose-300">
+                  {sceneModal.error}
+                </div>
               ) : (
                 sceneModal.lines.map((line) => {
                   const isTarget = line.i === sceneModal.match.lineIndex;
@@ -999,8 +1124,11 @@ export function SearchWorkspace() {
 
             <div className="mb-4 rounded-xl border border-zinc-800 bg-zinc-900/70 p-3 text-xs">
               <div className="font-medium text-zinc-300">
-                {bookmarkModal.match.animeTitle} · EP{" "}
-                {bookmarkModal.match.episodeNumber} @{" "}
+                {bookmarkModal.match.animeTitle} ·{" "}
+                {bookmarkModal.match.season === 0
+                  ? "OVA/Filme"
+                  : `S${String(bookmarkModal.match.season).padStart(2, "0")}`}{" "}
+                EP {String(bookmarkModal.match.episodeNumber).padStart(2, "0")} @{" "}
                 <span className="font-mono text-rose-400">
                   {formatTimestamp(bookmarkModal.match.startMs)}
                 </span>
@@ -1009,6 +1137,12 @@ export function SearchWorkspace() {
                 {bookmarkModal.match.text}
               </p>
             </div>
+
+            {bookmarkModal.error && (
+              <div className="mb-3 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+                {bookmarkModal.error}
+              </div>
+            )}
 
             <div className="space-y-3">
               <div>

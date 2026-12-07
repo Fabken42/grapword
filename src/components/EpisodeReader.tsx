@@ -104,11 +104,21 @@ function HighlightLocal({ text, term }: { text: string; term: string }) {
 export function EpisodeReader({ episodeId }: { episodeId: string }) {
   const searchParams = useSearchParams();
   const targetLineParam = searchParams.get("line");
+  const targetTimeParam = searchParams.get("t");
   const initialQueryParam = searchParams.get("q") ?? "";
 
   const targetLineIndex =
-    targetLineParam !== null && !Number.isNaN(Number(targetLineParam))
-      ? Number(targetLineParam)
+    targetLineParam !== null &&
+    targetLineParam.trim() !== "" &&
+    Number.isFinite(Number(targetLineParam))
+      ? Math.max(0, Math.trunc(Number(targetLineParam)))
+      : null;
+
+  const targetTimeMs =
+    targetTimeParam !== null &&
+    targetTimeParam.trim() !== "" &&
+    Number.isFinite(Number(targetTimeParam))
+      ? Math.max(0, Number(targetTimeParam))
       : null;
 
   const [episode, setEpisode] = useState<EpisodeData | null>(null);
@@ -124,6 +134,7 @@ export function EpisodeReader({ episodeId }: { episodeId: string }) {
   const [localFilter, setLocalFilter] = useState(initialQueryParam);
   const [onlyMatches, setOnlyMatches] = useState(false);
   const [jumpMinute, setJumpMinute] = useState("");
+  const [jumpError, setJumpError] = useState("");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [highlightedLine, setHighlightedLine] = useState<number | null>(
     targetLineIndex
@@ -135,14 +146,25 @@ export function EpisodeReader({ episodeId }: { episodeId: string }) {
     videoTag: string;
     note: string;
     saving: boolean;
+    error?: string;
   } | null>(null);
 
   useEffect(() => {
+    const controller = new AbortController();
+
     async function loadEpisode() {
       setLoading(true);
       setError("");
+      setOnlyMatches(false);
+      setJumpMinute("");
+      setJumpError("");
+      setHighlightedLine(targetLineIndex);
+      setLocalFilter(initialQueryParam);
+
       try {
-        const res = await fetch(`/api/episodes/${episodeId}`);
+        const res = await fetch(`/api/episodes/${episodeId}`, {
+          signal: controller.signal,
+        });
         const data = await res.json();
         if (!res.ok) {
           throw new Error(data.error || "Não foi possível carregar o episódio.");
@@ -154,23 +176,48 @@ export function EpisodeReader({ episodeId }: { episodeId: string }) {
         setNextEpisode(data.nextEpisode ?? null);
         setBookmarkedIds(new Set(data.bookmarkedLineIds ?? []));
       } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          return;
+        }
         setError(err instanceof Error ? err.message : "Erro ao carregar.");
       } finally {
-        setLoading(false);
+        if (!controller.signal.aborted) {
+          setLoading(false);
+        }
       }
     }
     loadEpisode();
-  }, [episodeId]);
+    return () => controller.abort();
+  }, [episodeId, initialQueryParam, targetLineIndex]);
 
-  // Rola automaticamente até a linha alvo (?line=X) após carregar
+  // Fecha modal com Escape
   useEffect(() => {
-    if (loading || targetLineIndex === null) return;
-    const el = document.getElementById(`line-${targetLineIndex}`);
+    if (!bookmarkModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setBookmarkModal(null);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [bookmarkModal]);
+
+  // Rola automaticamente até a linha alvo (?line=X ou ?t=MS) após carregar
+  useEffect(() => {
+    if (loading || lines.length === 0) return;
+
+    let resolvedLine: number | null = targetLineIndex;
+    if (resolvedLine === null && targetTimeMs !== null) {
+      const byTime =
+        lines.find((l) => l.st >= targetTimeMs) ?? lines[lines.length - 1];
+      if (byTime) resolvedLine = byTime.i;
+    }
+
+    if (resolvedLine === null) return;
+    const el = document.getElementById(`line-${resolvedLine}`);
     if (el) {
       el.scrollIntoView({ behavior: "smooth", block: "center" });
-      setHighlightedLine(targetLineIndex);
+      setHighlightedLine(resolvedLine);
     }
-  }, [loading, targetLineIndex]);
+  }, [loading, lines, targetLineIndex, targetTimeMs]);
 
   const trimmedFilter = localFilter.trim().toLowerCase();
 
@@ -213,19 +260,29 @@ export function EpisodeReader({ episodeId }: { episodeId: string }) {
 
   function handleJumpToTime(e: FormEvent) {
     e.preventDefault();
+    setJumpError("");
     const cleaned = jumpMinute.trim();
     if (!cleaned || lines.length === 0) return;
 
     // Aceita "12:30", "1:05:00" ou apenas minutos "12"
-    const parts = cleaned.split(":").map((p) => Number(p));
-    if (parts.some((n) => Number.isNaN(n))) return;
+    const rawParts = cleaned.split(":");
+    if (rawParts.length > 3 || rawParts.some((p) => p.trim() === "")) {
+      setJumpError("Use mm:ss, hh:mm:ss ou minutos");
+      return;
+    }
+
+    const parts = rawParts.map((p) => Number(p));
+    if (parts.some((n) => !Number.isFinite(n) || n < 0)) {
+      setJumpError("Tempo inválido");
+      return;
+    }
 
     let targetMs = 0;
     if (parts.length === 1) {
       targetMs = parts[0] * 60 * 1000;
     } else if (parts.length === 2) {
       targetMs = (parts[0] * 60 + parts[1]) * 1000;
-    } else if (parts.length === 3) {
+    } else {
       targetMs = (parts[0] * 3600 + parts[1] * 60 + parts[2]) * 1000;
     }
 
@@ -246,7 +303,9 @@ export function EpisodeReader({ episodeId }: { episodeId: string }) {
     e.preventDefault();
     if (!bookmarkModal || !episode) return;
 
-    setBookmarkModal((prev) => (prev ? { ...prev, saving: true } : null));
+    setBookmarkModal((prev) =>
+      prev ? { ...prev, saving: true, error: undefined } : null
+    );
     const { line, videoTag, note } = bookmarkModal;
 
     const prevLine = lines.find((l) => l.i === line.i - 1);
@@ -274,12 +333,24 @@ export function EpisodeReader({ episodeId }: { episodeId: string }) {
         }),
       });
 
-      if (res.ok) {
-        setBookmarkedIds((prev) => new Set(prev).add(line._id));
-        setBookmarkModal(null);
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Não foi possível salvar a cena.");
       }
-    } finally {
-      setBookmarkModal((prev) => (prev ? { ...prev, saving: false } : null));
+
+      setBookmarkedIds((prev) => new Set(prev).add(line._id));
+      setBookmarkModal(null);
+    } catch (err) {
+      setBookmarkModal((prev) =>
+        prev
+          ? {
+              ...prev,
+              saving: false,
+              error:
+                err instanceof Error ? err.message : "Erro ao salvar cena.",
+            }
+          : null
+      );
     }
   }
 
@@ -466,9 +537,17 @@ export function EpisodeReader({ episodeId }: { episodeId: string }) {
             <input
               type="text"
               value={jumpMinute}
-              onChange={(e) => setJumpMinute(e.target.value)}
+              onChange={(e) => {
+                setJumpMinute(e.target.value);
+                if (jumpError) setJumpError("");
+              }}
               placeholder="Ir p/ 12:30"
-              className="w-28 rounded-xl border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-rose-500 focus:outline-none"
+              title={jumpError || "Formato: 12:30, 1:05:00 ou apenas minutos"}
+              className={`w-28 rounded-xl border bg-zinc-950 px-3 py-2 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 focus:outline-none ${
+                jumpError
+                  ? "border-rose-500"
+                  : "border-zinc-800 focus:border-rose-500"
+              }`}
             />
             <button
               type="submit"
@@ -478,6 +557,9 @@ export function EpisodeReader({ episodeId }: { episodeId: string }) {
             </button>
           </form>
         </div>
+        {jumpError && (
+          <p className="mt-2 text-right text-[11px] text-rose-400">{jumpError}</p>
+        )}
       </section>
 
       {/* Lista completa de falas (linha 1 até a última) */}
@@ -654,6 +736,12 @@ export function EpisodeReader({ episodeId }: { episodeId: string }) {
                 {bookmarkModal.line.t}
               </p>
             </div>
+
+            {bookmarkModal.error && (
+              <div className="mb-3 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+                {bookmarkModal.error}
+              </div>
+            )}
 
             <div className="space-y-3">
               <div>

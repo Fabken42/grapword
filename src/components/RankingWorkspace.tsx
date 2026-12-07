@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useCallback, type FormEvent } from "react";
+import { useEffect, useState, useCallback, useRef, type FormEvent } from "react";
 import Link from "next/link";
 import {
   BarChart3,
@@ -89,6 +89,8 @@ interface CustomTermCountResponse {
   tookMs: number;
 }
 
+const LAST_RANKING_ANIME_KEY = "grepword:ranking:lastAnimeId";
+
 const POS_LABELS: Record<string, string> = {
   名詞: "Substantivo",
   動詞: "Verbo",
@@ -121,6 +123,7 @@ export function RankingWorkspace() {
   const [ranking, setRanking] = useState<RankingResponse | null>(null);
   const [loadingRanking, setLoadingRanking] = useState(false);
   const [rankingError, setRankingError] = useState("");
+  const rankingAbortRef = useRef<AbortController | null>(null);
 
   // Cálculo em lotes
   const [computing, setComputing] = useState(false);
@@ -133,18 +136,21 @@ export function RankingWorkspace() {
   const [newBlackReading, setNewBlackReading] = useState("");
   const [savingBlack, setSavingBlack] = useState(false);
   const [seedingDefaults, setSeedingDefaults] = useState(false);
+  const [blacklistError, setBlacklistError] = useState("");
 
   // Aliases (unificação manual)
   const [aliases, setAliases] = useState<AliasItem[]>([]);
   const [newAliasSource, setNewAliasSource] = useState("");
   const [newAliasTarget, setNewAliasTarget] = useState("");
   const [savingAlias, setSavingAlias] = useState(false);
+  const [aliasError, setAliasError] = useState("");
 
   // Modal rápido de mesclagem
   const [mergeModal, setMergeModal] = useState<{
     source: string;
     target: string;
     saving: boolean;
+    error?: string;
   } | null>(null);
 
   const [copiedRanking, setCopiedRanking] = useState(false);
@@ -172,7 +178,15 @@ export function RankingWorkspace() {
           const list: AnimeOption[] = data.animes ?? [];
           setAnimes(list);
           if (list.length > 0) {
-            setSelectedAnimeId(list[0]._id);
+            let savedId: string | null = null;
+            try {
+              savedId = window.localStorage.getItem(LAST_RANKING_ANIME_KEY);
+            } catch {
+              savedId = null;
+            }
+            const matchedSaved =
+              savedId && list.some((a) => a._id === savedId) ? savedId : null;
+            setSelectedAnimeId(matchedSaved ?? list[0]._id);
           }
         }
         if (blRes.ok) {
@@ -183,6 +197,11 @@ export function RankingWorkspace() {
           const data = await alRes.json();
           setAliases(data.items ?? []);
         }
+        if (!animesRes.ok) {
+          setRankingError("Não foi possível carregar a lista de animes.");
+        }
+      } catch {
+        setRankingError("Erro de conexão ao carregar dados do ranking.");
       } finally {
         setLoadingAnimes(false);
       }
@@ -190,9 +209,23 @@ export function RankingWorkspace() {
     init();
   }, []);
 
+  // Fecha modal de mesclagem com Escape
+  useEffect(() => {
+    if (!mergeModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMergeModal(null);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [mergeModal]);
+
   const fetchRanking = useCallback(
     async (animeId = selectedAnimeId) => {
       if (!animeId) return;
+      rankingAbortRef.current?.abort();
+      const controller = new AbortController();
+      rankingAbortRef.current = controller;
+
       setLoadingRanking(true);
       setRankingError("");
 
@@ -207,18 +240,25 @@ export function RankingWorkspace() {
         });
         if (posFilter) params.set("pos", posFilter);
 
-        const res = await fetch(`/api/ranking/${animeId}?${params.toString()}`);
+        const res = await fetch(`/api/ranking/${animeId}?${params.toString()}`, {
+          signal: controller.signal,
+        });
         const data = await res.json();
         if (!res.ok) {
           throw new Error(data.error || "Erro ao carregar ranking.");
         }
         setRanking(data);
       } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          return;
+        }
         setRankingError(
           err instanceof Error ? err.message : "Erro ao consultar ranking."
         );
       } finally {
-        setLoadingRanking(false);
+        if (rankingAbortRef.current === controller) {
+          setLoadingRanking(false);
+        }
       }
     },
     [
@@ -232,12 +272,26 @@ export function RankingWorkspace() {
     ]
   );
 
+  // Salva último anime escolhido e limpa o contador personalizado APENAS quando troca de anime
   useEffect(() => {
     if (selectedAnimeId) {
-      fetchRanking(selectedAnimeId);
+      try {
+        window.localStorage.setItem(LAST_RANKING_ANIME_KEY, selectedAnimeId);
+      } catch {
+        // ignore storage errors
+      }
       setCustomTermResult(null);
       setCustomTermError("");
     }
+  }, [selectedAnimeId]);
+
+  useEffect(() => {
+    if (selectedAnimeId) {
+      fetchRanking(selectedAnimeId);
+    }
+    return () => {
+      rankingAbortRef.current?.abort();
+    };
   }, [selectedAnimeId, fetchRanking]);
 
   async function handleCountCustomTerm(e: FormEvent) {
@@ -329,17 +383,21 @@ export function RankingWorkspace() {
   }
 
   async function quickBlacklistWord(item: RankedWord) {
-    const res = await fetch("/api/blacklist", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        word: item.word,
-        reading: item.reading,
-        category: POS_LABELS[item.pos] ?? "manual",
-      }),
-    });
-    if (res.ok) {
+    setRankingError("");
+    try {
+      const res = await fetch("/api/blacklist", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          word: item.word,
+          reading: item.reading,
+          category: POS_LABELS[item.pos] ?? "manual",
+        }),
+      });
       const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Erro ao adicionar à lista negra.");
+      }
       if (data.item) {
         setBlacklist((prev) => {
           if (prev.some((b) => b._id === data.item._id)) return prev;
@@ -347,22 +405,34 @@ export function RankingWorkspace() {
         });
       }
       await fetchRanking();
+    } catch (err) {
+      setRankingError(
+        err instanceof Error ? err.message : "Erro ao bloquear palavra."
+      );
     }
   }
 
   async function handleSeedDefaults() {
     setSeedingDefaults(true);
+    setBlacklistError("");
+    setRankingError("");
     try {
       const res = await fetch("/api/blacklist", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ seedDefaults: true }),
       });
-      if (res.ok) {
-        const data = await res.json();
-        setBlacklist(data.items ?? []);
-        await fetchRanking();
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Erro ao carregar lista padrão.");
       }
+      setBlacklist(data.items ?? []);
+      await fetchRanking();
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : "Erro ao carregar lista padrão.";
+      setBlacklistError(msg);
+      setRankingError(msg);
     } finally {
       setSeedingDefaults(false);
     }
@@ -372,6 +442,7 @@ export function RankingWorkspace() {
     e.preventDefault();
     if (!newBlackWord.trim()) return;
     setSavingBlack(true);
+    setBlacklistError("");
     try {
       const res = await fetch("/api/blacklist", {
         method: "POST",
@@ -382,28 +453,42 @@ export function RankingWorkspace() {
           category: "manual",
         }),
       });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.item) {
-          setBlacklist((prev) => [
-            data.item,
-            ...prev.filter((b) => b._id !== data.item._id),
-          ]);
-        }
-        setNewBlackWord("");
-        setNewBlackReading("");
-        await fetchRanking();
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Erro ao bloquear palavra.");
       }
+      if (data.item) {
+        setBlacklist((prev) => [
+          data.item,
+          ...prev.filter((b) => b._id !== data.item._id),
+        ]);
+      }
+      setNewBlackWord("");
+      setNewBlackReading("");
+      await fetchRanking();
+    } catch (err) {
+      setBlacklistError(
+        err instanceof Error ? err.message : "Erro ao bloquear palavra."
+      );
     } finally {
       setSavingBlack(false);
     }
   }
 
   async function handleRemoveBlacklist(id: string) {
-    const res = await fetch(`/api/blacklist/${id}`, { method: "DELETE" });
-    if (res.ok) {
+    setBlacklistError("");
+    try {
+      const res = await fetch(`/api/blacklist/${id}`, { method: "DELETE" });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error || "Erro ao remover palavra.");
+      }
       setBlacklist((prev) => prev.filter((b) => b._id !== id));
       await fetchRanking();
+    } catch (err) {
+      setBlacklistError(
+        err instanceof Error ? err.message : "Erro ao remover da lista negra."
+      );
     }
   }
 
@@ -411,6 +496,7 @@ export function RankingWorkspace() {
     e.preventDefault();
     if (!newAliasSource.trim() || !newAliasTarget.trim()) return;
     setSavingAlias(true);
+    setAliasError("");
     try {
       const res = await fetch("/api/aliases", {
         method: "POST",
@@ -420,18 +506,23 @@ export function RankingWorkspace() {
           target: newAliasTarget.trim(),
         }),
       });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.item) {
-          setAliases((prev) => [
-            data.item,
-            ...prev.filter((a) => a._id !== data.item._id),
-          ]);
-        }
-        setNewAliasSource("");
-        setNewAliasTarget("");
-        await fetchRanking();
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Erro ao salvar regra de unificação.");
       }
+      if (data.item) {
+        setAliases((prev) => [
+          data.item,
+          ...prev.filter((a) => a._id !== data.item._id),
+        ]);
+      }
+      setNewAliasSource("");
+      setNewAliasTarget("");
+      await fetchRanking();
+    } catch (err) {
+      setAliasError(
+        err instanceof Error ? err.message : "Erro ao salvar unificação."
+      );
     } finally {
       setSavingAlias(false);
     }
@@ -440,7 +531,9 @@ export function RankingWorkspace() {
   async function handleConfirmQuickMerge(e: FormEvent) {
     e.preventDefault();
     if (!mergeModal || !mergeModal.target.trim()) return;
-    setMergeModal((prev) => (prev ? { ...prev, saving: true } : null));
+    setMergeModal((prev) =>
+      prev ? { ...prev, saving: true, error: undefined } : null
+    );
     try {
       const res = await fetch("/api/aliases", {
         method: "POST",
@@ -450,27 +543,46 @@ export function RankingWorkspace() {
           target: mergeModal.target.trim(),
         }),
       });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.item) {
-          setAliases((prev) => [
-            data.item,
-            ...prev.filter((a) => a._id !== data.item._id),
-          ]);
-        }
-        setMergeModal(null);
-        await fetchRanking();
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Erro ao unificar grafias.");
       }
-    } finally {
-      setMergeModal((prev) => (prev ? { ...prev, saving: false } : null));
+      if (data.item) {
+        setAliases((prev) => [
+          data.item,
+          ...prev.filter((a) => a._id !== data.item._id),
+        ]);
+      }
+      setMergeModal(null);
+      await fetchRanking();
+    } catch (err) {
+      setMergeModal((prev) =>
+        prev
+          ? {
+              ...prev,
+              saving: false,
+              error:
+                err instanceof Error ? err.message : "Erro ao unificar grafias.",
+            }
+          : null
+      );
     }
   }
 
   async function handleRemoveAlias(id: string) {
-    const res = await fetch(`/api/aliases/${id}`, { method: "DELETE" });
-    if (res.ok) {
+    setAliasError("");
+    try {
+      const res = await fetch(`/api/aliases/${id}`, { method: "DELETE" });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error || "Erro ao remover regra.");
+      }
       setAliases((prev) => prev.filter((a) => a._id !== id));
       await fetchRanking();
+    } catch (err) {
+      setAliasError(
+        err instanceof Error ? err.message : "Erro ao remover regra."
+      );
     }
   }
 
@@ -663,7 +775,7 @@ export function RankingWorkspace() {
               <button
                 type="button"
                 disabled={computing || !selectedAnimeId}
-                onClick={() => runCompute(Boolean(ranking?.stale))}
+                onClick={() => runCompute(!ranking?.stale)}
                 className="inline-flex items-center justify-center gap-2 rounded-xl bg-rose-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-50 cursor-pointer"
               >
                 {computing ? (
@@ -1198,6 +1310,12 @@ export function RankingWorkspace() {
             </button>
           </div>
 
+          {blacklistError && (
+            <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-300">
+              {blacklistError}
+            </div>
+          )}
+
           <form
             onSubmit={handleAddBlacklist}
             className="flex flex-col gap-2.5 sm:flex-row"
@@ -1284,6 +1402,12 @@ export function RankingWorkspace() {
               <span className="font-jp text-zinc-200">マジ → 本気</span>.
             </p>
           </div>
+
+          {aliasError && (
+            <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-300">
+              {aliasError}
+            </div>
+          )}
 
           <form
             onSubmit={handleAddAlias}
@@ -1376,6 +1500,11 @@ export function RankingWorkspace() {
               </strong>{" "}
               dentro de qual palavra principal?
             </p>
+            {mergeModal.error && (
+              <div className="mb-3 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+                {mergeModal.error}
+              </div>
+            )}
             <input
               type="text"
               required
@@ -1383,7 +1512,7 @@ export function RankingWorkspace() {
               value={mergeModal.target}
               onChange={(e) =>
                 setMergeModal((prev) =>
-                  prev ? { ...prev, target: e.target.value } : null
+                  prev ? { ...prev, target: e.target.value, error: undefined } : null
                 )
               }
               placeholder="Ex: 僕 ou やばい"

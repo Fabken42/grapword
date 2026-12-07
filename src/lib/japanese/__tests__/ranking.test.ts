@@ -235,3 +235,36 @@ test("countCustomTermsInLines counts compound phrases, multiple spellings, repea
   assert.equal(result.topEpisodes[0].episodeNumber, 1);
   assert.equal(result.topEpisodes[0].count, 2);
 });
+
+test("buildAnimeRanking resolves aliases regardless of input order, handles chains and guards cycles", () => {
+  // Aliased entry appears BEFORE canonical target and has different POS
+  const raw: IWordStatEntry[] = [
+    { w: "ヤバ", r: "やば", p: "名詞", pd: "一般", c: 5, e: 2 },
+    { w: "ヤバい", r: "やばい", p: "形容詞", pd: "自立", c: 10, e: 4 },
+    { w: "やばい", r: "やばい", p: "形容詞", pd: "自立", c: 25, e: 8 },
+    // Cycle pair
+    { w: "A語", r: "", p: "名詞", pd: "一般", c: 3, e: 1 },
+    { w: "B語", r: "", p: "名詞", pd: "一般", c: 4, e: 1 },
+  ];
+
+  const { items } = buildAnimeRanking(raw, {
+    unifyVariants: false,
+    aliases: [
+      { source: "ヤバ", target: "ヤバい" },
+      { source: "ヤバい", target: "やばい" },
+      { source: "A語", target: "B語" },
+      { source: "B語", target: "A語" },
+    ],
+    totalEpisodes: 12,
+  });
+
+  const yabai = items.find((i) => i.word === "やばい");
+  assert.ok(yabai, "Expected transitive alias chain ヤバ -> ヤバい -> やばい to merge");
+  assert.equal(yabai.count, 40);
+  assert.equal(yabai.variants.length, 3);
+  assert.equal(
+    items.filter((i) => i.word === "やばい").length,
+    1,
+    "Should not split into duplicate groups when aliased entry comes first"
+  );
+});

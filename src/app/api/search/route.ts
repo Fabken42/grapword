@@ -33,45 +33,90 @@ export async function GET(request: NextRequest) {
     const { searchParams } = new URL(request.url);
     const q = (searchParams.get("q") ?? "").trim();
     const mode = searchParams.get("mode") === "exact" ? "exact" : "smart";
+    const sort =
+      searchParams.get("sort") === "relevance" ? "relevance" : "episodes";
     const animeIdsParam = (searchParams.get("animeIds") ?? "").trim();
     const seasonParam = searchParams.get("season");
-    const page = Math.max(1, Number(searchParams.get("page") ?? "1") || 1);
-    const limit = Math.min(
-      100,
-      Math.max(1, Number(searchParams.get("limit") ?? "30") || 30)
-    );
-    const contextRadius = Math.min(
-      2,
-      Math.max(0, Number(searchParams.get("context") ?? "1") || 0)
-    );
+    const rawPage = Number(searchParams.get("page") ?? "1");
+    const page = Number.isFinite(rawPage) ? Math.max(1, Math.trunc(rawPage)) : 1;
+    const rawLimit = Number(searchParams.get("limit") ?? "30");
+    const limit = Number.isFinite(rawLimit)
+      ? Math.min(100, Math.max(1, Math.trunc(rawLimit)))
+      : 30;
+    const rawContext = Number(searchParams.get("context") ?? "1");
+    const contextRadius = Number.isFinite(rawContext)
+      ? Math.min(2, Math.max(0, Math.trunc(rawContext)))
+      : 1;
 
     if (!q) {
       return NextResponse.json({
         results: [],
         total: 0,
         page,
+        limit,
         totalPages: 0,
         engine: mode === "smart" ? "atlas-japanese" : "exact",
         tookMs: 0,
       });
     }
 
-    const animeObjectIds = animeIdsParam
+    const rawAnimeIds = animeIdsParam
       ? animeIdsParam
           .split(",")
           .map((id) => id.trim())
-          .filter((id) => mongoose.Types.ObjectId.isValid(id))
-          .map((id) => new mongoose.Types.ObjectId(id))
+          .filter(Boolean)
       : [];
 
-    const seasonNum =
-      seasonParam !== null &&
-      seasonParam.trim() !== "" &&
-      !Number.isNaN(Number(seasonParam))
+    const animeObjectIds = rawAnimeIds
+      .filter((id) => mongoose.Types.ObjectId.isValid(id))
+      .map((id) => new mongoose.Types.ObjectId(id));
+
+    // Se o usuário enviou filtro de animes, mas nenhum ID é válido, não ignora o filtro silenciosamente
+    if (rawAnimeIds.length > 0 && animeObjectIds.length === 0) {
+      return NextResponse.json({
+        results: [],
+        total: 0,
+        page,
+        limit,
+        totalPages: 0,
+        engine: mode === "smart" ? "atlas-japanese" : "exact",
+        tookMs: Date.now() - startedAt,
+      });
+    }
+
+    const rawSeason =
+      seasonParam !== null && seasonParam.trim() !== ""
         ? Number(seasonParam)
-        : null;
+        : NaN;
+    const seasonNum =
+      Number.isFinite(rawSeason) && rawSeason >= 0 ? Math.trunc(rawSeason) : null;
 
     await connectDB();
+
+    // Carrega ordem alfabética dos animes sob demanda para agrupar por Anime (A→Z) -> Temporada -> Episódio -> Minutagem
+    let cachedOrderedAnimeIds: mongoose.Types.ObjectId[] | null = null;
+    const getOrderedAnimeIds = async () => {
+      if (cachedOrderedAnimeIds === null) {
+        const docs = await Anime.find({}).select({ _id: 1 }).sort({ title: 1 }).lean();
+        cachedOrderedAnimeIds = docs.map((a) => a._id);
+      }
+      return cachedOrderedAnimeIds;
+    };
+
+    const orderedAnimeIdsForEpisodes =
+      sort === "episodes" ? await getOrderedAnimeIds() : [];
+
+    const episodeSortStages: mongoose.PipelineStage.FacetPipelineStage[] =
+      sort === "episodes"
+        ? [
+            {
+              $addFields: {
+                _animeOrder: { $indexOfArray: [orderedAnimeIdsForEpisodes, "$a"] },
+              },
+            },
+            { $sort: { _animeOrder: 1, s: 1, ep: 1, st: 1, i: 1 } },
+          ]
+        : [];
 
     const skip = (page - 1) * limit;
     let matchedLines: RawMatchedLine[] = [];
@@ -125,6 +170,7 @@ export async function GET(request: NextRequest) {
           {
             $facet: {
               items: [
+                ...episodeSortStages,
                 { $skip: skip },
                 { $limit: limit },
                 {
@@ -138,7 +184,9 @@ export async function GET(request: NextRequest) {
                     et: 1,
                     t: 1,
                     sp: 1,
-                    score: { $meta: "searchScore" },
+                    ...(sort === "relevance"
+                      ? { score: { $meta: "searchScore" } }
+                      : {}),
                   },
                 },
               ],
@@ -171,11 +219,22 @@ export async function GET(request: NextRequest) {
             fallbackReason =
               "Índice Atlas Search (japanese_search) ainda não criado ou sincronizando — usando busca exata automática.";
             total = exactCheckCount;
-            matchedLines = (await SubtitleLine.find(exactFallbackFilter)
-              .sort({ a: 1, s: 1, ep: 1, st: 1 })
-              .skip(skip)
-              .limit(limit)
-              .lean()) as unknown as RawMatchedLine[];
+            const fallbackOrderedIds = await getOrderedAnimeIds();
+            matchedLines = (await SubtitleLine.aggregate([
+              { $match: exactFallbackFilter },
+              ...(fallbackOrderedIds.length > 0
+                ? [
+                    {
+                      $addFields: {
+                        _animeOrder: { $indexOfArray: [fallbackOrderedIds, "$a"] },
+                      },
+                    },
+                    { $sort: { _animeOrder: 1 as const, s: 1 as const, ep: 1 as const, st: 1 as const, i: 1 as const } },
+                  ]
+                : [{ $sort: { a: 1 as const, s: 1 as const, ep: 1 as const, st: 1 as const, i: 1 as const } }]),
+              { $skip: skip },
+              { $limit: limit },
+            ])) as unknown as RawMatchedLine[];
           }
         }
       } catch (searchError) {
@@ -201,13 +260,25 @@ export async function GET(request: NextRequest) {
         exactFilter.s = seasonNum;
       }
 
+      const exactOrderedIds = await getOrderedAnimeIds();
+
       const [count, docs] = await Promise.all([
         SubtitleLine.countDocuments(exactFilter),
-        SubtitleLine.find(exactFilter)
-          .sort({ a: 1, s: 1, ep: 1, st: 1 })
-          .skip(skip)
-          .limit(limit)
-          .lean(),
+        SubtitleLine.aggregate([
+          { $match: exactFilter },
+          ...(exactOrderedIds.length > 0
+            ? [
+                {
+                  $addFields: {
+                    _animeOrder: { $indexOfArray: [exactOrderedIds, "$a"] },
+                  },
+                },
+                { $sort: { _animeOrder: 1 as const, s: 1 as const, ep: 1 as const, st: 1 as const, i: 1 as const } },
+              ]
+            : [{ $sort: { a: 1 as const, s: 1 as const, ep: 1 as const, st: 1 as const, i: 1 as const } }]),
+          { $skip: skip },
+          { $limit: limit },
+        ]),
       ]);
 
       total = count;

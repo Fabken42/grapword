@@ -89,8 +89,8 @@ function deduplicateAndSort(
 }
 
 export function parseSrt(content: string): ParsedSubtitleLine[] {
-  const normalized = content.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
-  const blocks = normalized.split(/\n{2,}/);
+  const normalized = content.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+  const blocks = normalized.split(/\n[ \t]*\n+/);
   const rawLines: Array<{
     startMs: number;
     endMs: number;
@@ -132,8 +132,8 @@ export function parseSrt(content: string): ParsedSubtitleLine[] {
 }
 
 export function parseVtt(content: string): ParsedSubtitleLine[] {
-  const normalized = content.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
-  const blocks = normalized.split(/\n{2,}/);
+  const normalized = content.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+  const blocks = normalized.split(/\n[ \t]*\n+/);
   const rawLines: Array<{
     startMs: number;
     endMs: number;
@@ -183,7 +183,7 @@ export function parseVtt(content: string): ParsedSubtitleLine[] {
 }
 
 export function parseAss(content: string): ParsedSubtitleLine[] {
-  const normalized = content.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+  const normalized = content.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
   const rows = normalized.split("\n");
   const rawLines: Array<{
     startMs: number;
@@ -298,8 +298,10 @@ export function parseSubtitleContent(
     lines = parseAss(content);
   }
 
-  const durationMs =
-    lines.length > 0 ? Math.max(...lines.map((l) => l.endMs)) : 0;
+  let durationMs = 0;
+  for (const line of lines) {
+    if (line.endMs > durationMs) durationMs = line.endMs;
+  }
 
   return {
     format,

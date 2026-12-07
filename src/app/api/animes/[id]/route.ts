@@ -9,10 +9,26 @@ import { SubtitleLine } from "@/models/SubtitleLine";
 import { Bookmark } from "@/models/Bookmark";
 import { AnimeWordStats } from "@/models/AnimeWordStats";
 
+const safeCoverUrlSchema = z
+  .string()
+  .trim()
+  .refine(
+    (val) => {
+      if (val === "") return true;
+      try {
+        const parsed = new URL(val);
+        return parsed.protocol === "https:" || parsed.protocol === "http:";
+      } catch {
+        return false;
+      }
+    },
+    { message: "URL de capa inválida (use http:// ou https://)" }
+  );
+
 const updateAnimeSchema = z.object({
   title: z.string().trim().min(1).max(200).optional(),
   japaneseTitle: z.string().trim().max(200).optional(),
-  coverUrl: z.string().trim().url().optional().or(z.literal("")),
+  coverUrl: safeCoverUrlSchema.optional(),
   tags: z.array(z.string().trim().min(1).max(40)).max(20).optional(),
 });
 
@@ -65,7 +81,16 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
       return NextResponse.json({ error: "ID de anime inválido" }, { status: 400 });
     }
 
-    const body = await request.json();
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch {
+      return NextResponse.json(
+        { error: "Corpo da requisição JSON inválido." },
+        { status: 400 }
+      );
+    }
+
     const parsed = updateAnimeSchema.safeParse(body);
     if (!parsed.success) {
       return NextResponse.json(
@@ -89,6 +114,13 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
 
     if (!anime) {
       return NextResponse.json({ error: "Anime não encontrado" }, { status: 404 });
+    }
+
+    if (parsed.data.title) {
+      await Bookmark.updateMany(
+        { animeId: anime._id },
+        { $set: { animeTitle: anime.title } }
+      );
     }
 
     return NextResponse.json({ anime });

@@ -94,6 +94,9 @@ const BookmarkSchema = new Schema<IBookmark>(
 
 BookmarkSchema.index({ videoTag: 1, createdAt: -1 });
 BookmarkSchema.index({ createdAt: -1 });
+BookmarkSchema.index({ lineId: 1 });
+BookmarkSchema.index({ episodeId: 1 });
+BookmarkSchema.index({ animeId: 1 });
 
 export const Bookmark: Model<IBookmark> =
   mongoose.models.Bookmark ||

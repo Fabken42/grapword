@@ -27,6 +27,7 @@ export function formatFullTimestamp(ms: number): string {
 
 export function parseSrtOrVttTime(raw: string): number | null {
   const cleaned = raw.trim().replace(",", ".");
+  if (!cleaned || cleaned.includes("-")) return null;
   const parts = cleaned.split(":");
 
   let hours = 0;
@@ -34,17 +35,30 @@ export function parseSrtOrVttTime(raw: string): number | null {
   let seconds = 0;
 
   if (parts.length === 3) {
+    if (!/^\d+$/.test(parts[0]) || !/^\d+$/.test(parts[1]) || !/^\d+(?:\.\d+)?$/.test(parts[2])) {
+      return null;
+    }
     hours = Number(parts[0]);
     minutes = Number(parts[1]);
     seconds = Number(parts[2]);
   } else if (parts.length === 2) {
+    if (!/^\d+$/.test(parts[0]) || !/^\d+(?:\.\d+)?$/.test(parts[1])) {
+      return null;
+    }
     minutes = Number(parts[0]);
     seconds = Number(parts[1]);
   } else {
     return null;
   }
 
-  if (Number.isNaN(hours) || Number.isNaN(minutes) || Number.isNaN(seconds)) {
+  if (
+    !Number.isFinite(hours) ||
+    !Number.isFinite(minutes) ||
+    !Number.isFinite(seconds) ||
+    hours < 0 ||
+    minutes < 0 ||
+    seconds < 0
+  ) {
     return null;
   }
 

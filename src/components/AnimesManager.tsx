@@ -125,7 +125,11 @@ export function AnimesManager() {
   const [sanitizingAnimeId, setSanitizingAnimeId] = useState<string | null>(
     null
   );
-  const [sanitizeBanner, setSanitizeBanner] = useState<string>("");
+  const [sanitizeBanner, setSanitizeBanner] = useState<{
+    type: "success" | "error";
+    message: string;
+  } | null>(null);
+  const [actionError, setActionError] = useState<string>("");
 
   const loadData = useCallback(async () => {
     try {
@@ -141,10 +145,14 @@ export function AnimesManager() {
         setTargetAnimeId((prev) =>
           prev && list.some((a) => a._id === prev) ? prev : (list[0]?._id ?? "")
         );
+      } else {
+        setActionError("Não foi possível carregar a lista de animes.");
       }
       if (statsRes.ok) {
         setStats(await statsRes.json());
       }
+    } catch {
+      setActionError("Erro de conexão ao carregar o acervo.");
     } finally {
       setLoading(false);
     }
@@ -266,6 +274,7 @@ export function AnimesManager() {
 
     setUploadProgress({ done: 0, total: queuedFiles.length });
     let processedCount = 0;
+    const failedIds = new Set<string>();
 
     for (const chunk of chunks) {
       const formData = new FormData();
@@ -282,8 +291,10 @@ export function AnimesManager() {
         formData.append("files", item.file);
         if (!item.isZip) {
           overrides[item.file.name] = {
-            season: item.season,
-            episodeNumber: item.episodeNumber,
+            season: Number.isFinite(item.season) ? Math.max(0, Math.trunc(item.season)) : 1,
+            episodeNumber: Number.isFinite(item.episodeNumber)
+              ? Math.max(0, Math.trunc(item.episodeNumber))
+              : 1,
           };
         }
       }
@@ -297,6 +308,7 @@ export function AnimesManager() {
         const data = await res.json();
 
         if (!res.ok) {
+          for (const item of chunk) failedIds.add(item.id);
           report.errors.push({
             filename: chunk.map((c) => c.file.name).join(", "),
             reason: data.error || "Falha no envio do lote",
@@ -311,6 +323,7 @@ export function AnimesManager() {
           }
         }
       } catch {
+        for (const item of chunk) failedIds.add(item.id);
         report.errors.push({
           filename: chunk.map((c) => c.file.name).join(", "),
           reason: "Erro de rede ao enviar lote",
@@ -323,7 +336,7 @@ export function AnimesManager() {
 
     setUploading(false);
     setUploadReport(report);
-    setQueuedFiles([]);
+    setQueuedFiles((prev) => prev.filter((item) => failedIds.has(item.id)));
     await loadData();
 
     // Se o anime alvo estiver expandido, atualiza sua lista de episódios
@@ -359,15 +372,24 @@ export function AnimesManager() {
 
   async function deleteEpisode(animeId: string, episodeId: string) {
     if (!confirm("Remover este episódio e todas as suas falas?")) return;
-    const res = await fetch(`/api/episodes/${episodeId}`, { method: "DELETE" });
-    if (res.ok) {
+    setActionError("");
+    try {
+      const res = await fetch(`/api/episodes/${episodeId}`, { method: "DELETE" });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error || "Erro ao remover episódio.");
+      }
       await Promise.all([loadData(), loadEpisodes(animeId)]);
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : "Erro ao remover episódio."
+      );
     }
   }
 
   async function sanitizeAnime(anime: AnimeItem) {
     setSanitizingAnimeId(anime._id);
-    setSanitizeBanner("");
+    setSanitizeBanner(null);
 
     let offset = 0;
     let done = false;
@@ -391,17 +413,19 @@ export function AnimesManager() {
         done = Boolean(data.done);
       }
 
-      setSanitizeBanner(
-        `"${anime.title}" higienizado: ${totalCleaned.toLocaleString("pt-BR")} falas limpas (rótulos/efeitos removidos) e ${totalRemoved.toLocaleString("pt-BR")} linhas não-faladas removidas. Recalcule o ranking para ver a contagem atualizada.`
-      );
+      setSanitizeBanner({
+        type: "success",
+        message: `"${anime.title}" higienizado: ${totalCleaned.toLocaleString("pt-BR")} falas limpas (rótulos/efeitos removidos) e ${totalRemoved.toLocaleString("pt-BR")} linhas não-faladas removidas. Recalcule o ranking para ver a contagem atualizada.`,
+      });
       await loadData();
       if (expandedAnimeId === anime._id) {
         await loadEpisodes(anime._id);
       }
     } catch (err) {
-      setSanitizeBanner(
-        err instanceof Error ? err.message : "Erro ao higienizar."
-      );
+      setSanitizeBanner({
+        type: "error",
+        message: err instanceof Error ? err.message : "Erro ao higienizar.",
+      });
     } finally {
       setSanitizingAnimeId(null);
     }
@@ -415,10 +439,19 @@ export function AnimesManager() {
     ) {
       return;
     }
-    const res = await fetch(`/api/animes/${anime._id}`, { method: "DELETE" });
-    if (res.ok) {
+    setActionError("");
+    try {
+      const res = await fetch(`/api/animes/${anime._id}`, { method: "DELETE" });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error || "Erro ao remover anime.");
+      }
       if (expandedAnimeId === anime._id) setExpandedAnimeId(null);
       await loadData();
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : "Erro ao remover anime."
+      );
     }
   }
 
@@ -617,7 +650,17 @@ export function AnimesManager() {
               type="number"
               min={0}
               value={defaultSeason}
-              onChange={(e) => setDefaultSeason(e.target.value)}
+              onChange={(e) => {
+                const raw = e.target.value;
+                setDefaultSeason(raw);
+                const parsed = Number(raw);
+                if (raw.trim() !== "" && Number.isFinite(parsed) && parsed >= 0) {
+                  const forced = Math.trunc(parsed);
+                  setQueuedFiles((prev) =>
+                    prev.map((q) => (q.isZip ? q : { ...q, season: forced }))
+                  );
+                }
+              }}
               placeholder="Auto (0 = Filme/OVA)"
               className="w-full rounded-xl border border-zinc-800 bg-zinc-950 px-3 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-600 focus:border-rose-500 focus:outline-none"
             />
@@ -718,15 +761,17 @@ export function AnimesManager() {
                           type="number"
                           min={0}
                           value={item.season}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            const n = Number(e.target.value);
+                            const safeVal = Number.isFinite(n)
+                              ? Math.max(0, Math.trunc(n))
+                              : 0;
                             setQueuedFiles((prev) =>
                               prev.map((q) =>
-                                q.id === item.id
-                                  ? { ...q, season: Number(e.target.value) }
-                                  : q
+                                q.id === item.id ? { ...q, season: safeVal } : q
                               )
-                            )
-                          }
+                            );
+                          }}
                           className="w-14 rounded border border-zinc-700 bg-zinc-950 px-1.5 py-0.5 font-mono text-zinc-100"
                         />
                       </label>
@@ -736,18 +781,19 @@ export function AnimesManager() {
                           type="number"
                           min={0}
                           value={item.episodeNumber}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            const n = Number(e.target.value);
+                            const safeVal = Number.isFinite(n)
+                              ? Math.max(0, Math.trunc(n))
+                              : 0;
                             setQueuedFiles((prev) =>
                               prev.map((q) =>
                                 q.id === item.id
-                                  ? {
-                                      ...q,
-                                      episodeNumber: Number(e.target.value),
-                                    }
+                                  ? { ...q, episodeNumber: safeVal }
                                   : q
                               )
-                            )
-                          }
+                            );
+                          }}
                           className="w-16 rounded border border-zinc-700 bg-zinc-950 px-1.5 py-0.5 font-mono text-zinc-100"
                         />
                       </label>
@@ -801,13 +847,27 @@ export function AnimesManager() {
         {/* Relatório do upload */}
         {uploadReport && (
           <div className="mt-4 rounded-xl border border-zinc-800 bg-zinc-950 p-4 text-xs space-y-2">
-            <div className="flex items-center gap-2 font-semibold text-emerald-400">
-              <CheckCircle2 className="h-4 w-4" />
-              Importação concluída: {uploadReport.importedCount} novos ·{" "}
-              {uploadReport.replacedCount} atualizados ·{" "}
-              {uploadReport.totalLinesAdded.toLocaleString("pt-BR")} falas
-              indexadas
-            </div>
+            {uploadReport.importedCount === 0 &&
+            uploadReport.replacedCount === 0 &&
+            uploadReport.skippedCount === 0 &&
+            uploadReport.errors.length > 0 ? (
+              <div className="flex items-center gap-2 font-semibold text-rose-400">
+                <AlertCircle className="h-4 w-4" />
+                Nenhuma legenda foi importada ({uploadReport.errors.length}{" "}
+                {uploadReport.errors.length === 1 ? "erro" : "erros"})
+              </div>
+            ) : (
+              <div className="flex items-center gap-2 font-semibold text-emerald-400">
+                <CheckCircle2 className="h-4 w-4" />
+                Importação concluída: {uploadReport.importedCount} novos ·{" "}
+                {uploadReport.replacedCount} atualizados
+                {uploadReport.skippedCount > 0
+                  ? ` · ${uploadReport.skippedCount} ignorados`
+                  : ""}{" "}
+                · {uploadReport.totalLinesAdded.toLocaleString("pt-BR")} falas
+                indexadas
+              </div>
+            )}
             {uploadReport.errors.length > 0 && (
               <div className="space-y-1 pt-1 text-rose-300">
                 {uploadReport.errors.map((err, idx) => (
@@ -835,16 +895,46 @@ export function AnimesManager() {
           </span>
         </div>
 
-        {sanitizeBanner && (
-          <div className="flex items-start justify-between gap-3 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3.5 text-xs text-emerald-200">
+        {actionError && (
+          <div className="flex items-start justify-between gap-3 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3.5 text-xs text-rose-200">
             <div className="flex items-start gap-2">
-              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
-              <span>{sanitizeBanner}</span>
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+              <span>{actionError}</span>
             </div>
             <button
               type="button"
-              onClick={() => setSanitizeBanner("")}
-              className="text-emerald-300/70 hover:text-emerald-100 cursor-pointer"
+              onClick={() => setActionError("")}
+              className="text-rose-300/70 hover:text-rose-100 cursor-pointer"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        )}
+
+        {sanitizeBanner && (
+          <div
+            className={`flex items-start justify-between gap-3 rounded-xl border p-3.5 text-xs ${
+              sanitizeBanner.type === "error"
+                ? "border-rose-500/30 bg-rose-500/10 text-rose-200"
+                : "border-emerald-500/30 bg-emerald-500/10 text-emerald-200"
+            }`}
+          >
+            <div className="flex items-start gap-2">
+              {sanitizeBanner.type === "error" ? (
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+              ) : (
+                <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
+              )}
+              <span>{sanitizeBanner.message}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSanitizeBanner(null)}
+              className={
+                sanitizeBanner.type === "error"
+                  ? "text-rose-300/70 hover:text-rose-100 cursor-pointer"
+                  : "text-emerald-300/70 hover:text-emerald-100 cursor-pointer"
+              }
             >
               <X className="h-4 w-4" />
             </button>

@@ -18,7 +18,21 @@ interface FileOverride {
 
 interface ExtractedSubtitleFile {
   filename: string;
+  relativePath: string;
   content: string;
+}
+
+const MAX_ZIP_SUBTITLE_FILES = 250;
+const MAX_SINGLE_SUBTITLE_BYTES = 10 * 1024 * 1024; // 10 MB
+const MAX_TOTAL_EXTRACTED_BYTES = 50 * 1024 * 1024; // 50 MB
+
+function parseSafeNonNegativeInt(val: unknown): number | null {
+  if (val === undefined || val === null || String(val).trim() === "") {
+    return null;
+  }
+  const n = Number(val);
+  if (!Number.isFinite(n)) return null;
+  return Math.max(0, Math.trunc(n));
 }
 
 function decodeBufferToUtf8(buffer: Uint8Array): string {
@@ -48,6 +62,8 @@ async function extractFilesFromUpload(
   const items: ExtractedSubtitleFile[] = [];
   const errors: Array<{ filename: string; reason: string }> = [];
 
+  let totalExtractedBytes = 0;
+
   for (const file of uploadedFiles) {
     const lowerName = file.name.toLowerCase();
 
@@ -55,17 +71,53 @@ async function extractFilesFromUpload(
       try {
         const arrayBuf = await file.arrayBuffer();
         const zip = await JSZip.loadAsync(arrayBuf);
-        const entries = Object.values(zip.files).filter(
-          (entry) => !entry.dir && !entry.name.startsWith("__MACOSX/")
-        );
+        const entries = Object.values(zip.files).filter((entry) => {
+          if (entry.dir) return false;
+          if (entry.name.startsWith("__MACOSX/") || entry.name.includes("/__MACOSX/")) {
+            return false;
+          }
+          const base = entry.name.split("/").pop() ?? entry.name;
+          // Ignora arquivos ocultos / AppleDouble do macOS (._ep01.srt)
+          if (base.startsWith("._") || base.startsWith(".")) return false;
+          return true;
+        });
+
+        let zipSubtitleCount = 0;
 
         for (const entry of entries) {
           const basename = entry.name.split("/").pop() ?? entry.name;
           if (!detectSubtitleFormat(basename)) continue;
 
+          zipSubtitleCount += 1;
+          if (zipSubtitleCount > MAX_ZIP_SUBTITLE_FILES) {
+            errors.push({
+              filename: file.name,
+              reason: `ZIP excede o limite de ${MAX_ZIP_SUBTITLE_FILES} arquivos de legenda por envio.`,
+            });
+            break;
+          }
+
           const bytes = await entry.async("uint8array");
+          if (bytes.byteLength > MAX_SINGLE_SUBTITLE_BYTES) {
+            errors.push({
+              filename: basename,
+              reason: "Arquivo de legenda excede o limite de 10 MB.",
+            });
+            continue;
+          }
+
+          totalExtractedBytes += bytes.byteLength;
+          if (totalExtractedBytes > MAX_TOTAL_EXTRACTED_BYTES) {
+            errors.push({
+              filename: file.name,
+              reason: "Tamanho total descomprimido do envio excede o limite de 50 MB.",
+            });
+            break;
+          }
+
           items.push({
             filename: basename,
+            relativePath: entry.name,
             content: decodeBufferToUtf8(bytes),
           });
         }
@@ -89,9 +141,19 @@ async function extractFilesFromUpload(
       continue;
     }
 
+    if (file.size > MAX_SINGLE_SUBTITLE_BYTES) {
+      errors.push({
+        filename: file.name,
+        reason: "Arquivo excede o limite de 10 MB.",
+      });
+      continue;
+    }
+
     const bytes = new Uint8Array(await file.arrayBuffer());
+    totalExtractedBytes += bytes.byteLength;
     items.push({
       filename: file.name,
+      relativePath: file.name,
       content: decodeBufferToUtf8(bytes),
     });
   }
@@ -119,12 +181,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const defaultSeason =
-      defaultSeasonRaw !== null &&
-      String(defaultSeasonRaw).trim() !== "" &&
-      !Number.isNaN(Number(defaultSeasonRaw))
-        ? Math.max(0, Number(defaultSeasonRaw))
-        : null;
+    const defaultSeason = parseSafeNonNegativeInt(defaultSeasonRaw);
 
     let overrides: Record<string, FileOverride> = {};
     if (typeof overridesRaw === "string" && overridesRaw.trim()) {
@@ -180,20 +237,21 @@ export async function POST(request: NextRequest) {
           continue;
         }
 
-        const detected = parseEpisodeFromFilename(item.filename, idx + 1);
-        const override = overrides[item.filename];
+        const detected = parseEpisodeFromFilename(item.relativePath, idx + 1);
+        const override = overrides[item.relativePath] ?? overrides[item.filename];
+
+        const overrideSeason = parseSafeNonNegativeInt(override?.season);
+        const overrideEpisode = parseSafeNonNegativeInt(override?.episodeNumber);
 
         const season =
-          override?.season !== undefined
-            ? Math.max(0, Number(override.season))
+          overrideSeason !== null
+            ? overrideSeason
             : defaultSeason !== null
               ? defaultSeason
               : detected.season;
 
         const episodeNumber =
-          override?.episodeNumber !== undefined
-            ? Math.max(0, Number(override.episodeNumber))
-            : detected.episodeNumber;
+          overrideEpisode !== null ? overrideEpisode : detected.episodeNumber;
 
         const title = override?.title?.trim() ?? "";
 
@@ -205,6 +263,7 @@ export async function POST(request: NextRequest) {
 
         let status: "imported" | "replaced" | "skipped" = "imported";
         let episodeDoc;
+        let createdNewEpisode = false;
 
         if (existingEpisode) {
           if (!overwrite) {
@@ -219,15 +278,9 @@ export async function POST(request: NextRequest) {
           }
 
           status = "replaced";
-          await SubtitleLine.deleteMany({ epId: existingEpisode._id });
-
-          existingEpisode.sourceFilename = item.filename;
-          existingEpisode.format = parsed.format;
-          existingEpisode.lineCount = parsed.lines.length;
-          existingEpisode.durationMs = parsed.durationMs;
-          if (title) existingEpisode.title = title;
-          episodeDoc = await existingEpisode.save();
+          episodeDoc = existingEpisode;
         } else {
+          createdNewEpisode = true;
           episodeDoc = await Episode.create({
             animeId: anime._id,
             season,
@@ -235,7 +288,7 @@ export async function POST(request: NextRequest) {
             title,
             sourceFilename: item.filename,
             format: parsed.format,
-            lineCount: parsed.lines.length,
+            lineCount: 0,
             durationMs: parsed.durationMs,
           });
         }
@@ -252,7 +305,36 @@ export async function POST(request: NextRequest) {
           ...(line.speaker ? { sp: line.speaker } : {}),
         }));
 
-        await SubtitleLine.insertMany(lineDocs, { ordered: false });
+        try {
+          if (!createdNewEpisode) {
+            await SubtitleLine.deleteMany({ epId: episodeDoc._id });
+          }
+
+          await SubtitleLine.insertMany(lineDocs, { ordered: false });
+
+          episodeDoc.sourceFilename = item.filename;
+          episodeDoc.format = parsed.format;
+          episodeDoc.lineCount = lineDocs.length;
+          episodeDoc.durationMs = parsed.durationMs;
+          if (title) episodeDoc.title = title;
+          await episodeDoc.save();
+        } catch (insertErr) {
+          if (createdNewEpisode) {
+            await Promise.all([
+              SubtitleLine.deleteMany({ epId: episodeDoc._id }),
+              Episode.deleteOne({ _id: episodeDoc._id }),
+            ]);
+          } else {
+            const actualCount = await SubtitleLine.countDocuments({
+              epId: episodeDoc._id,
+            });
+            await Episode.updateOne(
+              { _id: episodeDoc._id },
+              { $set: { lineCount: actualCount } }
+            );
+          }
+          throw insertErr;
+        }
 
         totalLinesAdded += lineDocs.length;
         results.push({
